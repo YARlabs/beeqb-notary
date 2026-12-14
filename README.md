@@ -6,8 +6,6 @@
 >
 > **What beeqb notary does not do:** It is not a payment processor, escrow bank, or arbitrator. It issues tamper-evident cryptographic proofs backed by an append-only RFC 9162 Merkle transparency log.
 
-*(Original Russian specification preserved at [docs/SPEC.ru.md](docs/SPEC.ru.md).)*
-
 ---
 
 ## Key Features
