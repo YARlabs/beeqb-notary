@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust Clippy & Tests (Nightly / Edition 2024)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: notary
+          POSTGRES_PASSWORD: notary
+          POSTGRES_DB: notary
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd="pg_isready -U notary -d notary"
+          --health-interval=2s
+          --health-timeout=5s
+          --health-retries=15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --workspace
+
+  sdks:
+    name: TypeScript, Python & Dart SDK Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dart-lang/setup-dart@v1
+      - name: Test TypeScript SDK
+        run: node --test sdk/typescript/test/sdk.test.mjs
+      - name: Test Python SDK
+        run: PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests
+      - name: Analyze & Test Dart SDK
+        working-directory: sdk/dart
+        run: |
+          dart pub get
+          dart analyze
+          dart test

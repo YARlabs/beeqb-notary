@@ -1,0 +1,49 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: notary-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-notary}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-notary}
+      POSTGRES_DB: ${POSTGRES_DB:-notary}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - notary_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notary -d notary"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  notary-server:
+    build: .
+    container_name: notary-server
+    profiles: ["server"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NOTARY_ID: ${NOTARY_ID:-beeqb.com}
+      NOTARY_BIND_ADDR: 0.0.0.0:8080
+      NOTARY_DATABASE_URL: postgres://${POSTGRES_USER:-notary}:${POSTGRES_PASSWORD:-notary}@postgres:5432/${POSTGRES_DB:-notary}
+      NOTARY_LOG_DIR: /data/log
+      NOTARY_EVIDENCE_DIR: /data/evidence
+      NOTARY_DEFAULT_STORAGE_MODE: ${NOTARY_DEFAULT_STORAGE_MODE:-sealed}
+      NOTARY_ADMIN_TOKEN: ${NOTARY_ADMIN_TOKEN:-}
+      NOTARY_DEV_SIGNING_KEY: ${NOTARY_DEV_SIGNING_KEY:-}
+      NOTARY_KMS_KEY_ID: ${NOTARY_KMS_KEY_ID:-}
+      NOTARY_KMS_ENDPOINT: ${NOTARY_KMS_ENDPOINT:-}
+      NOTARY_KMS_PUBKEY: ${NOTARY_KMS_PUBKEY:-}
+      NOTARY_TSA_URL: ${NOTARY_TSA_URL:-}
+      NOTARY_RATE_LIMIT_PER_MIN: ${NOTARY_RATE_LIMIT_PER_MIN:-600}
+      NOTARY_CLEANUP_INTERVAL_SEC: ${NOTARY_CLEANUP_INTERVAL_SEC:-300}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - notary_data:/data
+
+volumes:
+  notary_pgdata:
+  notary_data:

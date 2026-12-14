@@ -1,0 +1,8 @@
+pyproject.toml
+notary_sdk/__init__.py
+notary_sdk/client.py
+notary_sdk.egg-info/PKG-INFO
+notary_sdk.egg-info/SOURCES.txt
+notary_sdk.egg-info/dependency_links.txt
+notary_sdk.egg-info/top_level.txt
+tests/test_sdk.py

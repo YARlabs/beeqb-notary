@@ -1,0 +1,6 @@
+# Build context: sources only. Never the local secrets or build output.
+.env
+*.env
+.git
+target
+**/node_modules

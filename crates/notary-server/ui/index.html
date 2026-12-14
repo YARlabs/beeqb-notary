@@ -1,0 +1,1411 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>beeqb notary console — cryptographic notarization</title>
+  <meta name="description"
+    content="beeqb notary console: manage keys and agent mandates, notarize commitments, approve pending signatures and verify receipts in your browser.">
+  <link rel="icon"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f17'/%3E%3Cg transform='rotate(30 16 16)' fill='none' stroke='%23fbbf24' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='9.5' cy='16' r='4.2'/%3E%3Cline x1='13.7' y1='11.8' x2='13.7' y2='24.5'/%3E%3Cline x1='18.3' y1='8.5' x2='18.3' y2='20.2'/%3E%3Ccircle cx='22.5' cy='16' r='4.2'/%3E%3Cpath d='M18.3 8.5 Q16.3 5.5 14.5 5.2 M18.3 8.5 Q20.3 5.5 22.1 5.2' stroke-width='1.35'/%3E%3C/g%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 14px 24px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+
+    header h1 {
+      margin: 0;
+      font-size: 18px;
+      letter-spacing: 0.4px;
+    }
+
+    header h1 a {
+      color: var(--text);
+    }
+
+    .badge {
+      font-family: ui-monospace, monospace;
+      font-size: 12px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: #21262d;
+      border: 1px solid var(--border);
+      color: var(--accent);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .badge.ok {
+      color: var(--ok);
+    }
+
+    .badge.warn {
+      color: var(--warn);
+    }
+
+    .badge.err {
+      color: var(--err);
+    }
+
+    nav {
+      display: flex;
+      gap: 6px;
+      padding: 12px 24px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      flex-wrap: wrap;
+    }
+
+    nav button {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      padding: 8px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 14px;
+    }
+
+    nav button[aria-selected="true"] {
+      background: var(--panel);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    nav button:focus-visible,
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    textarea:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    main {
+      max-width: 1060px;
+      margin: 24px auto;
+      padding: 0 20px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+
+    .card h2 {
+      margin-top: 0;
+      font-size: 16px;
+    }
+
+    .card h3 {
+      font-size: 14px;
+      margin: 18px 0 8px;
+    }
+
+    .hint {
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .notice {
+      border: 1px solid var(--warn);
+      background: rgba(210, 153, 34, 0.08);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 13px;
+      line-height: 1.5;
+      margin: 10px 0;
+    }
+
+    .notice.err {
+      border-color: var(--err);
+      background: rgba(248, 81, 73, 0.08);
+    }
+
+    .row {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+      align-items: flex-end;
+    }
+
+    .field {
+      flex: 1;
+      min-width: 220px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    label {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    input,
+    select,
+    textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-family: ui-monospace, monospace;
+      font-size: 13px;
+    }
+
+    textarea {
+      min-height: 110px;
+      resize: vertical;
+    }
+
+    button.primary {
+      background: #238636;
+      color: #fff;
+      border: none;
+      padding: 8px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+
+    button.secondary {
+      background: #21262d;
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    button.danger {
+      background: #da3633;
+      color: #fff;
+      border: none;
+      padding: 8px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin: 8px 0;
+    }
+
+    pre {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      padding: 12px;
+      border-radius: 6px;
+      overflow-x: auto;
+      font-size: 12px;
+      max-height: 420px;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    pre:empty {
+      display: none;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th,
+    td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    td.mono,
+    .mono {
+      font-family: ui-monospace, monospace;
+      font-size: 12px;
+      word-break: break-all;
+    }
+
+    .ok {
+      color: var(--ok);
+    }
+
+    .err {
+      color: var(--err);
+    }
+
+    .warn {
+      color: var(--warn);
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    footer {
+      max-width: 1060px;
+      margin: 36px auto 24px;
+      padding: 16px 20px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+
+<body>
+  <header>
+    <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;">
+      <h1><a href="/" style="display:inline-flex;align-items:center;gap:8px;"><svg xmlns="http://www.w3.org/2000/svg"
+            viewBox="0 0 32 32" width="24" height="24" aria-hidden="true">
+            <g transform="rotate(30 16 16)" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-linecap="round"
+              stroke-linejoin="round">
+              <circle cx="9.5" cy="16" r="4.2" />
+              <line x1="13.7" y1="11.8" x2="13.7" y2="24.5" />
+              <line x1="18.3" y1="8.5" x2="18.3" y2="20.2" />
+              <circle cx="22.5" cy="16" r="4.2" />
+              <path d="M18.3 8.5 Q16.3 5.5 14.5 5.2 M18.3 8.5 Q20.3 5.5 22.1 5.2" stroke-width="1.3" />
+            </g>
+          </svg>notary</a> <span style="color:var(--muted);font-weight:400;font-size:14px;">console</span></h1>
+      <a href="https://yar.ink/docs/notary/overview" target="_blank" rel="noopener"
+        style="font-size:13px;">Documentation</a>
+    </div>
+    <div id="activeKeyBadge" class="badge" role="status">No key loaded</div>
+  </header>
+  <nav role="tablist" aria-label="Console sections">
+    <button role="tab" id="tabbtn-keys" aria-controls="tab-keys" data-tab="keys">Keys</button>
+    <button role="tab" id="tabbtn-commitments" aria-controls="tab-commitments"
+      data-tab="commitments">Commitments</button>
+    <button role="tab" id="tabbtn-mandates" aria-controls="tab-mandates" data-tab="mandates">Mandates</button>
+    <button role="tab" id="tabbtn-approvals" aria-controls="tab-approvals" data-tab="approvals">Approvals</button>
+    <button role="tab" id="tabbtn-chain" aria-controls="tab-chain" data-tab="chain">Amendment chain</button>
+    <button role="tab" id="tabbtn-verify" aria-controls="tab-verify" data-tab="verify">Verify receipt</button>
+    <button role="tab" id="tabbtn-log" aria-controls="tab-log" data-tab="log">Public log</button>
+  </nav>
+  <main>
+    <div id="cryptoNotice" class="notice err" hidden>
+      This browser does not support Ed25519/X25519 in WebCrypto. Use a current version of Chrome, Edge, Firefox or
+      Safari, or use the <code>notary</code> CLI.
+    </div>
+
+    <!-- KEYS -->
+    <section id="tab-keys" role="tabpanel" aria-labelledby="tabbtn-keys">
+      <div class="card">
+        <h2>Your keys</h2>
+        <p class="hint">An Ed25519 key signs; a separate X25519 key decrypts sealed evidence. Both are generated in this
+          browser and the private parts are never sent to the server.</p>
+        <div class="notice">
+          Private keys are kept in this browser's local storage. Anyone with access to this browser profile can use them
+          unless you set a passphrase.
+          Export a backup: a lost key cannot be recovered, and a party is identified only by its key.
+        </div>
+        <div id="lockedBox" class="row" hidden>
+          <div class="field"><label for="unlockPass">Passphrase</label><input id="unlockPass" type="password"
+              autocomplete="current-password"></div>
+          <button class="primary" id="btnUnlock">Unlock key</button>
+        </div>
+        <div class="row">
+          <div class="field"><label for="keyPass">Passphrase for storing the key in this browser (optional,
+              recommended)</label><input id="keyPass" type="password" autocomplete="new-password"></div>
+        </div>
+        <div class="actions">
+          <button class="primary" id="btnGenerate">Generate new key pair</button>
+          <button class="secondary" id="btnRegister">Register on this notary</button>
+          <button class="secondary" id="btnExport">Download key file</button>
+          <button class="secondary" id="btnRotate">Rotate key</button>
+          <button class="danger" id="btnRevoke">Revoke key</button>
+          <button class="secondary" id="btnForget">Forget key on this device</button>
+        </div>
+        <div class="row">
+          <div class="field"><label for="keyIdOut">Signing key (key_id)</label><input id="keyIdOut" readonly></div>
+          <div class="field"><label for="encPubOut">Encryption key (enc_pubkey)</label><input id="encPubOut" readonly>
+          </div>
+        </div>
+        <h3>Import a key file</h3>
+        <p class="hint">The same JSON format as the <code>notary</code> CLI key file
+          (<code>~/.notary/keys/*.json</code>).</p>
+        <div class="field"><label for="importKeyFile">Key file</label><input id="importKeyFile" type="file"
+            accept="application/json,.json"></div>
+        <pre id="keysStatus" aria-live="polite"></pre>
+      </div>
+    </section>
+
+    <!-- COMMITMENTS -->
+    <section id="tab-commitments" role="tabpanel" aria-labelledby="tabbtn-commitments" hidden>
+      <div class="card">
+        <h2>Open a commitment</h2>
+        <div class="row">
+          <div class="field"><label for="cId">commitment_id</label><input id="cId" placeholder="sha256:..."></div>
+          <button class="primary" id="btnLoadCommitment">Open</button>
+        </div>
+        <div id="cView"></div>
+        <pre id="cOut" aria-live="polite"></pre>
+      </div>
+      <div class="card">
+        <h2>Notarize a new commitment</h2>
+        <p class="hint">The terms never leave this browser: only their salted hash is sent. Before the request is sent,
+          the console downloads a <strong>terms proof</strong> (terms + salt). Keep it: without it nobody can show that
+          these terms match the hash. Evidence bundles (sealed, escrowed, public) are created with the CLI, SDKs or the
+          agent server; commitments created here use the <code>self</code> storage mode.</p>
+        <div class="row">
+          <div class="field"><label for="nKind">kind</label>
+            <select id="nKind">
+              <option>bilateral</option>
+              <option>unilateral</option>
+              <option>multilateral</option>
+              <option>purchase</option>
+            </select>
+          </div>
+          <div class="field"><label for="nQuorum">quorum (multilateral only)</label><input id="nQuorum"
+              placeholder="e.g. 2"></div>
+          <div class="field"><label for="nValid">valid until (UTC, optional)</label><input id="nValid"
+              type="datetime-local"></div>
+        </div>
+        <div class="row">
+          <div class="field"><label for="nPrev">prev — commitment being amended (optional)</label><input id="nPrev"
+              placeholder="sha256:..."></div>
+          <div class="field"><label for="nLabel">public label (optional, visible to the notary — nothing
+              sensitive)</label><input id="nLabel"></div>
+        </div>
+        <div class="row">
+          <div class="field"><label for="nTerms">Terms (JSON)</label><textarea id="nTerms"
+              placeholder='{"service":"Website redesign","price":"1200 EUR","deadline":"2027-02-01"}'></textarea></div>
+          <div class="field"><label for="nParties">Parties (JSON)</label><textarea id="nParties"></textarea></div>
+        </div>
+        <button class="primary" id="btnCreate">Sign and notarize</button>
+        <pre id="nOut" aria-live="polite"></pre>
+      </div>
+    </section>
+
+    <!-- MANDATES -->
+    <section id="tab-mandates" role="tabpanel" aria-labelledby="tabbtn-mandates" hidden>
+      <div class="card">
+        <h2>Issue an agent mandate</h2>
+        <p class="hint">A mandate lets an agent sign for you within limits. Above <code>confirm above</code>, the
+          agent's commitment waits in your Approvals.</p>
+        <div class="row">
+          <div class="field"><label for="mAgent">Agent key_id</label><input id="mAgent" placeholder="ed25519:..."></div>
+          <div class="field"><label for="mKinds">Kinds (comma-separated)</label><input id="mKinds"
+              value="bilateral,purchase"></div>
+          <div class="field"><label for="mSchemas">Schemas (comma-separated, optional)</label><input id="mSchemas"
+              placeholder="rental/v1"></div>
+        </div>
+        <div class="row">
+          <div class="field"><label for="mCurrency">Currency</label><input id="mCurrency" value="EUR" maxlength="8">
+          </div>
+          <div class="field"><label for="mMax">Max amount (optional)</label><input id="mMax" value="400"
+              inputmode="decimal"></div>
+          <div class="field"><label for="mAbove">Confirm above (optional)</label><input id="mAbove" value="150"
+              inputmode="decimal"></div>
+          <div class="field"><label for="mDays">Valid days</label><input id="mDays" value="30" inputmode="numeric">
+          </div>
+        </div>
+        <div class="row">
+          <div class="field"><label for="mCounter">Counterparties: "any" or comma-separated key_ids
+              (optional)</label><input id="mCounter" placeholder="any"></div>
+        </div>
+        <div class="actions">
+          <button class="primary" id="btnMandate">Sign and register mandate</button>
+          <button class="secondary" id="btnMandates">Refresh my mandates</button>
+        </div>
+        <div id="mandatesList"></div>
+        <pre id="mandatesOut" aria-live="polite"></pre>
+      </div>
+    </section>
+
+    <!-- APPROVALS -->
+    <section id="tab-approvals" role="tabpanel" aria-labelledby="tabbtn-approvals" hidden>
+      <div class="card">
+        <h2>Approvals</h2>
+        <p class="hint">Pending commitments where you are a party or the principal of an agent party — for example an
+          agent's deal above its <code>confirm above</code> limit (<code>needs_human</code>). Read the commitment before
+          you sign: your signature confirms these exact terms.</p>
+        <button class="primary" id="btnApprovals">Refresh</button>
+        <div id="approvalsList" style="margin-top:14px;"></div>
+        <pre id="approvalsOut" aria-live="polite"></pre>
+      </div>
+    </section>
+
+    <!-- CHAIN -->
+    <section id="tab-chain" role="tabpanel" aria-labelledby="tabbtn-chain" hidden>
+      <div class="card">
+        <h2>Amendment chain</h2>
+        <p class="hint">Every edition of an agreement from the original (<code>root</code>) to the edition in force
+          (<code>head</code>), plus amendments still collecting signatures.</p>
+        <div class="row">
+          <div class="field"><label for="chainCid">commitment_id (any edition)</label><input id="chainCid"
+              placeholder="sha256:..."></div>
+          <button class="primary" id="btnChain">Show chain</button>
+        </div>
+        <div id="chainView"></div>
+        <pre id="chainOut" aria-live="polite"></pre>
+      </div>
+    </section>
+
+    <!-- VERIFY -->
+    <section id="tab-verify" role="tabpanel" aria-labelledby="tabbtn-verify" hidden>
+      <div class="card">
+        <h2>Verify a receipt</h2>
+        <p class="hint">Runs entirely in this browser. The receipt is checked against the notary's published keys, not
+          against the key written inside the receipt, so a receipt from a different or fake notary fails.</p>
+        <div class="row">
+          <div class="field"><label for="vReceipt">receipt.json</label><textarea id="vReceipt"></textarea></div>
+          <div class="field"><label for="vCommitment">commitment.json</label><textarea id="vCommitment"></textarea>
+          </div>
+        </div>
+        <div class="row">
+          <div class="field"><label for="vWellKnown">Notary keys: the notary's <code>/.well-known/notary</code>
+              document</label><textarea id="vWellKnown"></textarea></div>
+        </div>
+        <div class="actions">
+          <button class="secondary" id="btnFetchWk">Fetch keys from this notary</button>
+          <span id="wkPinInfo" class="hint"></span>
+        </div>
+        <h3>Optional</h3>
+        <div class="row">
+          <div class="field"><label for="vMandates">Mandates (JSON array) — needed when an agent signed</label><textarea
+              id="vMandates" placeholder="[]"></textarea></div>
+          <div class="field"><label for="vTerms">Terms proof (terms + salt) — checks the terms against
+              terms_hash</label><textarea id="vTerms"></textarea></div>
+        </div>
+        <div class="row">
+          <div class="field"><label for="vDisclosure">Disclosure proof — checks one disclosed evidence item against
+              evidence_root</label><textarea id="vDisclosure"></textarea></div>
+        </div>
+        <button class="primary" id="btnVerify">Verify</button>
+        <pre id="verifyOut" aria-live="polite"></pre>
+      </div>
+    </section>
+
+    <!-- LOG -->
+    <section id="tab-log" role="tabpanel" aria-labelledby="tabbtn-log" hidden>
+      <div class="card">
+        <h2>Public log</h2>
+        <p class="hint">The console remembers the last signed checkpoint it saw from this notary. On each refresh it
+          asks for a consistency proof and checks that the new log extends the old one. A failure means the notary
+          showed you a rewritten history.</p>
+        <div class="actions">
+          <button class="primary" id="btnLog">Refresh and check consistency</button>
+          <button class="secondary" id="btnForgetCp">Forget remembered checkpoint</button>
+        </div>
+        <div id="logStatus"></div>
+        <h3>Latest entries</h3>
+        <div id="logEntries"></div>
+        <pre id="logOut" aria-live="polite"></pre>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div><strong>beeqb notary</strong> (<a href="https://beeqb.com">beeqb.com</a>) — independent, free and open source ·
+      <a href="https://github.com/yarlabs/beeqb-notary" target="_blank" rel="noopener">source code</a></div>
+    <div>Powered by <a href="https://yar.ink" target="_blank" rel="noopener"><strong>YAR.INK</strong></a></div>
+  </footer>
+
+  <script>
+    'use strict';
+    const LS_KEY = 'notary_ui_keyfile_v1';
+    const LS_KEY_ENC = 'notary_ui_keyfile_enc_v1';
+    const LS_WK = 'notary_ui_pinned_wellknown_v1';
+    const LS_CP = 'notary_ui_last_checkpoint_v1';
+    let currentKey = null;
+    let lastCommitment = null;
+
+    const $ = (id) => document.getElementById(id);
+    const enc = new TextEncoder();
+
+    // ---------- encoding ----------
+    function b64urlEncode(bytes) {
+      let bin = '';
+      for (const b of bytes) bin += String.fromCharCode(b);
+      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+    function b64urlDecode(str) {
+      let s = String(str).replace(/-/g, '+').replace(/_/g, '/');
+      while (s.length % 4) s += '=';
+      const bin = atob(s);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    function toHex(bytes) { return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join(''); }
+    function fromHex(hex) {
+      if (!/^([0-9a-fA-F]{2})*$/.test(hex)) throw new Error('invalid hex');
+      const out = new Uint8Array(hex.length / 2);
+      for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+      return out;
+    }
+    function concat(...parts) {
+      const len = parts.reduce((n, p) => n + p.length, 0);
+      const out = new Uint8Array(len);
+      let o = 0;
+      for (const p of parts) { out.set(p, o); o += p.length; }
+      return out;
+    }
+    function stripSha(h) {
+      const s = String(h || '');
+      if (!s.startsWith('sha256:')) throw new Error(`expected a sha256: hash, got "${s.slice(0, 24)}"`);
+      return s.slice(7);
+    }
+
+    // RFC 8785 JCS canonicalization
+    function jcs(val) {
+      if (val === null || typeof val !== 'object') return JSON.stringify(val);
+      if (Array.isArray(val)) return '[' + val.map(jcs).join(',') + ']';
+      const keys = Object.keys(val).filter(k => val[k] !== undefined).sort();
+      return '{' + keys.map(k => JSON.stringify(k) + ':' + jcs(val[k])).join(',') + '}';
+    }
+    async function sha256(data) { return new Uint8Array(await crypto.subtle.digest('SHA-256', data)); }
+    async function sha256Prefixed(data) { return 'sha256:' + toHex(await sha256(data)); }
+    async function hashLeaf(bytes) { return sha256(concat(new Uint8Array([0]), bytes)); }
+    async function hashNode(l, r) { return sha256(concat(new Uint8Array([1]), l, r)); }
+
+    // Same field rules as the server, so commitment_id matches whatever shape the JSON was pasted in.
+    function normalizeCommitment(c) {
+      if (!c || typeof c !== 'object') throw new Error('commitment must be a JSON object');
+      const out = {
+        version: c.version ?? 1,
+        kind: c.kind,
+        terms_hash: c.terms_hash,
+        storage_mode: c.storage_mode ?? 'sealed',
+        parties: (c.parties || []).map(p => ({ key_id: p.key_id, role: p.role, must_sign: !!p.must_sign })),
+        prev: c.prev ?? null
+      };
+      for (const k of ['evidence_root', 'quorum', 'valid_until', 'meta']) {
+        if (c[k] !== undefined && c[k] !== null) out[k] = c[k];
+      }
+      return out;
+    }
+    async function commitmentId(c) { return sha256Prefixed(enc.encode(jcs(normalizeCommitment(c)))); }
+    async function partiesHash(c) { return sha256Prefixed(enc.encode(jcs(normalizeCommitment(c).parties))); }
+
+    // Timestamps as the server serializes them: whole seconds, "Z".
+    function isoSeconds(d) { const x = new Date(d.getTime()); x.setUTCMilliseconds(0); return x.toISOString().replace('.000Z', 'Z'); }
+
+    // ---------- Ed25519 ----------
+    async function importEd25519Private(seed32) {
+      const pkcs8 = concat(new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]), seed32);
+      return crypto.subtle.importKey('pkcs8', pkcs8, { name: 'Ed25519' }, false, ['sign']);
+    }
+    async function importEd25519Public(keyId) {
+      const s = String(keyId || '');
+      if (!s.startsWith('ed25519:')) throw new Error(`not an ed25519 key: ${s.slice(0, 24)}`);
+      return crypto.subtle.importKey('raw', b64urlDecode(s.slice(8)), { name: 'Ed25519' }, false, ['verify']);
+    }
+    async function signBytes(seedHex, msgBytes) {
+      const priv = await importEd25519Private(fromHex(seedHex));
+      return 'ed25519sig:' + b64urlEncode(new Uint8Array(await crypto.subtle.sign('Ed25519', priv, msgBytes)));
+    }
+    async function verifySig(keyId, sig, msgBytes) {
+      const s = String(sig || '');
+      if (!s.startsWith('ed25519sig:')) return false;
+      return crypto.subtle.verify('Ed25519', await importEd25519Public(keyId), b64urlDecode(s.slice(11)), msgBytes);
+    }
+    const commitMsg = (cid, termsHash, phash) => enc.encode(`NOTARY-v1/commit\0${cid}${termsHash}${phash}`);
+
+    // ---------- UI helpers ----------
+    function el(tag, attrs, ...children) {
+      const n = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) {
+        if (k === 'class') n.className = v;
+        else if (k === 'onclick') n.addEventListener('click', v);
+        else n.setAttribute(k, v);
+      }
+      for (const c of children) if (c !== null && c !== undefined) n.append(c instanceof Node ? c : String(c));
+      return n;
+    }
+    function setOut(id, text, cls) { const o = $(id); o.textContent = text; o.className = cls || ''; }
+    function showResult(id, status, data) {
+      const ok = status >= 200 && status < 300;
+      let text = `HTTP ${status}`;
+      if (!ok && data && data.error) {
+        text += ` — ${data.error.code}: ${data.error.message}`;
+        if (data.error.action_required === 'needs_human') text += '\nThe principal must approve this in Approvals.';
+      }
+      setOut(id, text + '\n' + JSON.stringify(data, null, 2), ok ? '' : 'err');
+      return ok;
+    }
+    function run(outId, fn) {
+      return async (ev) => {
+        const btn = ev && ev.currentTarget;
+        if (btn) btn.disabled = true;
+        try { await fn(); } catch (e) { setOut(outId, 'Error: ' + (e && e.message ? e.message : e), 'err'); }
+        finally { if (btn) btn.disabled = false; }
+      };
+    }
+    function download(name, obj) {
+      const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+      const a = el('a', { href: URL.createObjectURL(blob), download: name });
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+    function parseJsonField(id, name, optional) {
+      const raw = $(id).value.trim();
+      if (!raw) { if (optional) return null; throw new Error(`${name} is empty`); }
+      try { return JSON.parse(raw); } catch (e) { throw new Error(`${name} is not valid JSON: ${e.message}`); }
+    }
+    function requireKey() { if (!currentKey) throw new Error('Load a key first (Keys tab).'); return currentKey; }
+    const shortId = (s) => { const t = String(s || ''); return t.length > 26 ? t.slice(0, 18) + '…' + t.slice(-6) : t; };
+
+    // ---------- HTTP ----------
+    async function readJson(res) {
+      const text = await res.text();
+      try { return text ? JSON.parse(text) : null; } catch (_) { return { raw: text }; }
+    }
+    async function signedFetch(method, path, bodyObj) {
+      const key = requireKey();
+      const bodyStr = bodyObj ? JSON.stringify(bodyObj) : '';
+      const bodyHash = toHex(await sha256(enc.encode(bodyStr)));
+      const ts = Math.floor(Date.now() / 1000).toString();
+      const nonce = crypto.randomUUID();
+      const sig = await signBytes(key.signing_secret_hex, enc.encode(`NOTARY-v1/http\0${method}\0${path}\0${ts}\0${nonce}\0${bodyHash}`));
+      const res = await fetch(path, {
+        method,
+        headers: {
+          'content-type': 'application/json',
+          'x-notary-key': key.key_id,
+          'x-notary-signature': sig,
+          'x-notary-timestamp': ts,
+          'x-notary-nonce': nonce
+        },
+        body: bodyObj ? bodyStr : undefined
+      });
+      return { status: res.status, data: await readJson(res) };
+    }
+    async function readFetch(path) {
+      if (currentKey) return signedFetch('GET', path, null);
+      const res = await fetch(path);
+      return { status: res.status, data: await readJson(res) };
+    }
+    const cpath = (cid, suffix) => `/v1/commitments/${encodeURIComponent(cid)}${suffix || ''}`;
+
+    // ---------- tabs ----------
+    function showTab(name, focus) {
+      const target = $('tab-' + name);
+      if (!target) return;
+      document.querySelectorAll('main section[role="tabpanel"]').forEach(s => { s.hidden = s !== target; });
+      document.querySelectorAll('nav [role="tab"]').forEach(b => {
+        const on = b.dataset.tab === name;
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+        b.tabIndex = on ? 0 : -1;
+        if (on && focus) b.focus();
+      });
+      if (location.hash.slice(1) !== name) history.replaceState(null, '', '#' + name);
+    }
+    document.querySelectorAll('nav [role="tab"]').forEach((b, i, all) => {
+      b.addEventListener('click', () => showTab(b.dataset.tab));
+      b.addEventListener('keydown', (e) => {
+        let j = null;
+        if (e.key === 'ArrowRight') j = (i + 1) % all.length;
+        if (e.key === 'ArrowLeft') j = (i - 1 + all.length) % all.length;
+        if (e.key === 'Home') j = 0;
+        if (e.key === 'End') j = all.length - 1;
+        if (j !== null) { e.preventDefault(); showTab(all[j].dataset.tab, true); }
+      });
+    });
+
+    // ---------- key storage ----------
+    async function passKey(pass, salt) {
+      const base = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveKey']);
+      return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 600000, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    }
+    async function storeKey(key, pass) {
+      if (pass) {
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await passKey(pass, salt), enc.encode(JSON.stringify(key))));
+        localStorage.setItem(LS_KEY_ENC, JSON.stringify({ key_id: key.key_id, salt: b64urlEncode(salt), iv: b64urlEncode(iv), ct: b64urlEncode(ct) }));
+        localStorage.removeItem(LS_KEY);
+      } else {
+        localStorage.setItem(LS_KEY, JSON.stringify(key));
+        localStorage.removeItem(LS_KEY_ENC);
+      }
+    }
+    function validateKeyFile(k) {
+      if (!k || typeof k !== 'object') throw new Error('key file must be a JSON object');
+      if (!/^ed25519:[A-Za-z0-9_-]{43}$/.test(k.key_id || '')) throw new Error('key_id must be ed25519:<base64url>');
+      if (!/^x25519:[A-Za-z0-9_-]{43}$/.test(k.enc_pubkey || '')) throw new Error('enc_pubkey must be x25519:<base64url>');
+      if (!/^[0-9a-f]{64}$/i.test(k.signing_secret_hex || '') || !/^[0-9a-f]{64}$/i.test(k.enc_secret_hex || '')) throw new Error('secret keys must be 64 hex characters');
+      return { key_id: k.key_id, enc_pubkey: k.enc_pubkey, signing_secret_hex: k.signing_secret_hex, enc_secret_hex: k.enc_secret_hex };
+    }
+    async function checkKeyPair(k) {
+      // The signing secret must produce the declared key_id.
+      const sig = await signBytes(k.signing_secret_hex, enc.encode('NOTARY-v1/self-check'));
+      if (!(await verifySig(k.key_id, sig, enc.encode('NOTARY-v1/self-check')))) throw new Error('signing secret does not match key_id');
+    }
+    function updateKeyUI() {
+      const badge = $('activeKeyBadge');
+      const locked = !currentKey && localStorage.getItem(LS_KEY_ENC);
+      $('lockedBox').hidden = !locked;
+      if (currentKey) {
+        badge.textContent = currentKey.key_id;
+        badge.title = currentKey.key_id;
+        badge.className = 'badge ok';
+        $('keyIdOut').value = currentKey.key_id;
+        $('encPubOut').value = currentKey.enc_pubkey;
+        const p = $('nParties');
+        if (!p.value.trim()) p.value = JSON.stringify([{ key_id: currentKey.key_id, role: 'party_a', must_sign: true }, { key_id: 'ed25519:...', role: 'party_b', must_sign: true }], null, 2);
+      } else {
+        badge.textContent = locked ? 'Key locked — unlock in Keys' : 'No key loaded';
+        badge.className = locked ? 'badge warn' : 'badge';
+        $('keyIdOut').value = locked ? JSON.parse(locked).key_id : '';
+        $('encPubOut').value = '';
+      }
+    }
+    async function rawKeyPair() {
+      const edKp = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+      const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', edKp.privateKey));
+      const pub32 = new Uint8Array(await crypto.subtle.exportKey('raw', edKp.publicKey));
+      const xKp = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+      const xPkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', xKp.privateKey));
+      const xPub32 = new Uint8Array(await crypto.subtle.exportKey('raw', xKp.publicKey));
+      return {
+        key_id: 'ed25519:' + b64urlEncode(pub32),
+        enc_pubkey: 'x25519:' + b64urlEncode(xPub32),
+        signing_secret_hex: toHex(pkcs8.slice(pkcs8.length - 32)),
+        enc_secret_hex: toHex(xPkcs8.slice(xPkcs8.length - 32))
+      };
+    }
+
+    $('btnGenerate').addEventListener('click', run('keysStatus', async () => {
+      if ((currentKey || localStorage.getItem(LS_KEY_ENC)) && !confirm('Replace the key stored in this browser? Download a backup of the current key first if you still need it.')) return;
+      currentKey = await rawKeyPair();
+      await storeKey(currentKey, $('keyPass').value);
+      updateKeyUI();
+      setOut('keysStatus', 'New key pair generated' + ($('keyPass').value ? ' and stored encrypted with your passphrase.' : '.') + '\nNext: register it on this notary, then download a backup.', 'ok');
+    }));
+    $('btnUnlock').addEventListener('click', run('keysStatus', async () => {
+      const stored = JSON.parse(localStorage.getItem(LS_KEY_ENC) || 'null');
+      if (!stored) return;
+      let plain;
+      try {
+        plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64urlDecode(stored.iv) }, await passKey($('unlockPass').value, b64urlDecode(stored.salt)), b64urlDecode(stored.ct));
+      } catch (_) { throw new Error('wrong passphrase'); }
+      currentKey = validateKeyFile(JSON.parse(new TextDecoder().decode(plain)));
+      $('unlockPass').value = '';
+      updateKeyUI();
+      setOut('keysStatus', 'Key unlocked for this page.', 'ok');
+    }));
+    $('btnRegister').addEventListener('click', run('keysStatus', async () => {
+      const k = requireKey();
+      const { status, data } = await signedFetch('POST', '/v1/keys', { key_id: k.key_id, pubkey: k.key_id, enc_pubkey: k.enc_pubkey, identity_level: 'L0' });
+      showResult('keysStatus', status, data);
+    }));
+    $('btnExport').addEventListener('click', run('keysStatus', async () => {
+      const k = requireKey();
+      download(`notary-key-${k.key_id.slice(8, 16)}.json`, k);
+      setOut('keysStatus', 'Key file downloaded. It contains your private keys: store it offline and never share it.', 'warn');
+    }));
+    $('btnRotate').addEventListener('click', run('keysStatus', async () => {
+      const oldKey = requireKey();
+      if (!confirm('Rotate this key? The old key stops being usable; signatures made with it stay valid.')) return;
+      const newKey = await rawKeyPair();
+      const rotSig = await signBytes(oldKey.signing_secret_hex, enc.encode(`NOTARY-v1/key-rotate\0${oldKey.key_id}\0${newKey.key_id}`));
+      const { status, data } = await signedFetch('POST', `/v1/keys/${encodeURIComponent(oldKey.key_id)}/rotate`, {
+        new_key_id: newKey.key_id, new_pubkey: newKey.key_id, new_enc_pubkey: newKey.enc_pubkey, signature: rotSig
+      });
+      if (showResult('keysStatus', status, data)) {
+        currentKey = newKey;
+        await storeKey(currentKey, $('keyPass').value);
+        updateKeyUI();
+        download(`notary-key-${newKey.key_id.slice(8, 16)}.json`, newKey);
+      }
+    }));
+    $('btnRevoke').addEventListener('click', run('keysStatus', async () => {
+      const k = requireKey();
+      if (!confirm(`Revoke ${k.key_id}? This cannot be undone. Signatures made before the revocation stay valid; the key can no longer sign anything.`)) return;
+      const sig = await signBytes(k.signing_secret_hex, enc.encode(`NOTARY-v1/key-revoke\0${k.key_id}`));
+      const { status, data } = await signedFetch('POST', `/v1/keys/${encodeURIComponent(k.key_id)}/revoke`, { signature: sig });
+      showResult('keysStatus', status, data);
+    }));
+    $('btnForget').addEventListener('click', run('keysStatus', async () => {
+      if (!confirm('Remove the key from this browser? Without a backup file it is gone for good.')) return;
+      localStorage.removeItem(LS_KEY);
+      localStorage.removeItem(LS_KEY_ENC);
+      currentKey = null;
+      updateKeyUI();
+      setOut('keysStatus', 'Key removed from this browser.', 'ok');
+    }));
+    $('importKeyFile').addEventListener('change', run('keysStatus', async () => {
+      const f = $('importKeyFile').files[0];
+      if (!f) return;
+      const k = validateKeyFile(JSON.parse(await f.text()));
+      await checkKeyPair(k);
+      currentKey = k;
+      await storeKey(currentKey, $('keyPass').value);
+      $('importKeyFile').value = '';
+      updateKeyUI();
+      setOut('keysStatus', 'Imported key ' + k.key_id, 'ok');
+    }));
+
+    // ---------- commitments ----------
+    function partyTable(commitment, signatures) {
+      const signed = new Map((signatures || []).map(s => [s.party_key_id, s]));
+      const t = el('table', {}, el('tr', {}, el('th', {}, 'role'), el('th', {}, 'key_id'), el('th', {}, 'must sign'), el('th', {}, 'signed')));
+      for (const p of commitment.parties || []) {
+        const s = signed.get(p.key_id);
+        t.append(el('tr', {}, el('td', {}, p.role), el('td', { class: 'mono' }, p.key_id), el('td', {}, p.must_sign ? 'yes' : 'no'),
+          el('td', { class: s ? 'ok' : 'warn' }, s ? `${s.signed_by}${s.mandate_id ? ' (mandate)' : ''} · ${s.signed_at}` : 'not yet')));
+      }
+      return t;
+    }
+    async function loadCommitment(cid) {
+      const { status, data } = await readFetch(cpath(cid));
+      const view = $('cView');
+      view.replaceChildren();
+      if (!showResult('cOut', status, data)) { lastCommitment = null; return; }
+      setOut('cOut', '');
+      lastCommitment = data;
+      const c = data.commitment;
+      const mine = currentKey && (c.parties || []).some(p => p.key_id === currentKey.key_id);
+      const iSigned = currentKey && (data.signatures || []).some(s => s.party_key_id === currentKey.key_id);
+      view.append(
+        el('p', {}, 'Status: ', el('span', { class: 'badge' }, data.status), '  kind: ', el('code', {}, c.kind), '  storage: ', el('code', {}, c.storage_mode),
+          c.prev ? el('span', {}, '  amends ', el('code', {}, shortId(c.prev))) : null),
+        c.meta && c.meta.label ? el('p', { class: 'hint' }, 'Label: ', c.meta.label) : null,
+        partyTable(c, data.signatures)
+      );
+      if ((data.events || []).length) {
+        const t = el('table', {}, el('tr', {}, el('th', {}, 'event'), el('th', {}, 'by'), el('th', {}, 'reason hash'), el('th', {}, 'at')));
+        for (const e of data.events) t.append(el('tr', {}, el('td', {}, e.event_type), el('td', { class: 'mono' }, shortId(e.actor_key_id)), el('td', { class: 'mono' }, e.payload_hash ? shortId(e.payload_hash) : '—'), el('td', {}, e.created_at)));
+        view.append(el('h3', {}, 'Events'), t);
+      }
+      const actions = el('div', { class: 'actions' },
+        el('button', { class: 'secondary', onclick: run('cOut', async () => download(`commitment-${cid.slice(7, 19)}.json`, normalizeCommitment(c))) }, 'Download commitment.json'),
+        el('button', {
+          class: 'secondary', onclick: run('cOut', async () => {
+            const r = await readFetch(cpath(cid, '/receipt'));
+            if (showResult('cOut', r.status, r.data)) { download(`receipt-${cid.slice(7, 19)}.json`, r.data); setOut('cOut', 'Receipt downloaded.', 'ok'); }
+          })
+        }, 'Download receipt.json'),
+        el('button', {
+          class: 'secondary', onclick: run('cOut', async () => {
+            const r = await readFetch(cpath(cid, '/receipt'));
+            if (!showResult('cOut', r.status, r.data)) return;
+            $('vReceipt').value = JSON.stringify(r.data, null, 2);
+            $('vCommitment').value = JSON.stringify(normalizeCommitment(c), null, 2);
+            showTab('verify');
+          })
+        }, 'Verify this receipt'));
+      if (mine && !iSigned && data.status === 'pending') {
+        actions.append(el('button', {
+          class: 'primary', onclick: run('cOut', async () => {
+            if (!confirm('Sign this commitment? Your signature confirms the exact terms behind terms_hash.')) return;
+            await signAsParty(c, 'cOut');
+            await loadCommitment(cid);
+          })
+        }, 'Sign as party'));
+      }
+      view.append(actions);
+      if (mine) {
+        const sel = el('select', { id: 'evType', 'aria-label': 'event type' });
+        for (const t of ['fulfilled', 'disputed', 'settled', 'revoke', 'withdraw']) sel.append(el('option', {}, t));
+        const reason = el('input', { id: 'evReason', placeholder: 'Reason (optional; only its hash is sent)' });
+        view.append(el('h3', {}, 'Record an event'),
+          el('p', { class: 'hint' }, 'fulfilled / disputed / revoke on an active commitment; disputed also after the other side marked it fulfilled; settled / revoke on a disputed one; withdraw while pending. revoke takes effect only when every party has recorded it.'),
+          el('div', { class: 'row' }, el('div', { class: 'field' }, el('label', { for: 'evType' }, 'event'), sel), el('div', { class: 'field' }, el('label', { for: 'evReason' }, 'reason'), reason),
+            el('button', {
+              class: 'primary', onclick: run('cOut', async () => {
+                const ev = sel.value;
+                if (!confirm(`Record "${ev}" on this commitment? Events are permanent entries in the public log.`)) return;
+                const text = reason.value.trim();
+                const payloadHash = text ? await sha256Prefixed(enc.encode(text)) : null;
+                const sig = await signBytes(requireKey().signing_secret_hex, enc.encode(`NOTARY-v1/event\0${cid}\0${ev}\0${payloadHash || ''}`));
+                const { status, data } = await signedFetch('POST', cpath(cid, '/events'), { event_type: ev, payload_hash: payloadHash, signature: sig });
+                if (showResult('cOut', status, data)) {
+                  if (text) download(`event-reason-${cid.slice(7, 19)}.json`, { commitment_id: cid, event_type: ev, reason: text, payload_hash: payloadHash });
+                  await loadCommitment(cid);
+                  setOut('cOut', `Recorded "${ev}".` + (text ? ' The reason text was saved to a file: keep it to prove what the hash stands for.' : ''), 'ok');
+                }
+              })
+            }, 'Sign and record')));
+      }
+    }
+    async function signAsParty(c, outId) {
+      const k = requireKey();
+      const cid = await commitmentId(c);
+      const sig = await signBytes(k.signing_secret_hex, commitMsg(cid, c.terms_hash, await partiesHash(c)));
+      const { status, data } = await signedFetch('POST', cpath(cid, '/signatures'), { signature: sig, signed_by: 'human' });
+      return showResult(outId, status, data);
+    }
+    $('btnLoadCommitment').addEventListener('click', run('cOut', async () => {
+      const cid = $('cId').value.trim();
+      if (!cid) throw new Error('enter a commitment_id');
+      await loadCommitment(cid);
+    }));
+    $('btnCreate').addEventListener('click', run('nOut', async () => {
+      const k = requireKey();
+      const terms = parseJsonField('nTerms', 'Terms');
+      const parties = parseJsonField('nParties', 'Parties');
+      if (!Array.isArray(parties) || !parties.length) throw new Error('Parties must be a non-empty array');
+      for (const p of parties) {
+        if (!/^ed25519:[A-Za-z0-9_-]{43}$/.test(p.key_id || '')) throw new Error(`invalid party key_id: ${p.key_id}`);
+        if (!p.role) throw new Error('every party needs a role');
+      }
+      if (!parties.some(p => p.key_id === k.key_id)) throw new Error('your key must be one of the parties');
+      const kind = $('nKind').value;
+      const c = { version: 1, kind, terms_hash: '', storage_mode: 'self', parties, prev: $('nPrev').value.trim() || null };
+      if (kind === 'multilateral' && $('nQuorum').value.trim()) {
+        const q = parseInt($('nQuorum').value, 10);
+        if (!(q > 0 && q <= parties.length)) throw new Error('quorum must be between 1 and the number of parties');
+        c.quorum = q;
+      }
+      if ($('nValid').value) c.valid_until = isoSeconds(new Date($('nValid').value + 'Z'));
+      if ($('nLabel').value.trim()) c.meta = { label: $('nLabel').value.trim() };
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      c.terms_hash = await sha256Prefixed(concat(salt, enc.encode(jcs(terms))));
+      const norm = normalizeCommitment(c);
+      const cid = await commitmentId(norm);
+      if (!confirm(`Sign and notarize?\n\ncommitment_id ${cid}\n\nA terms proof file (terms + salt) is downloaded first. Keep it private and safe.`)) return;
+      download(`notary-terms-${cid.slice(7, 23)}.json`, { version: 1, commitment_id: cid, terms_hash: c.terms_hash, salt: toHex(salt), terms });
+      download(`commitment-${cid.slice(7, 19)}.json`, norm);
+      const sig = await signBytes(k.signing_secret_hex, commitMsg(cid, norm.terms_hash, await partiesHash(norm)));
+      const { status, data } = await signedFetch('POST', '/v1/commitments', { commitment: norm, signature: sig, signed_by: 'human' });
+      if (showResult('nOut', status, data)) {
+        $('cId').value = cid;
+        await loadCommitment(cid);
+        setOut('nOut', `Notarized: ${cid}\nStatus: ${data.event}. Send the commitment file to the other parties so they can sign it.`, 'ok');
+      }
+    }));
+
+    // ---------- mandates ----------
+    function parseAmount(id, currency) {
+      const v = $(id).value.trim();
+      if (!v) return undefined;
+      if (!/^\d+(\.\d+)?$/.test(v)) throw new Error(`${id === 'mMax' ? 'Max amount' : 'Confirm above'} must be a positive number`);
+      return { currency, value: v };
+    }
+    $('btnMandate').addEventListener('click', run('mandatesOut', async () => {
+      const k = requireKey();
+      const agent = $('mAgent').value.trim();
+      if (!/^ed25519:[A-Za-z0-9_-]{43}$/.test(agent)) throw new Error('Agent key_id must be ed25519:<base64url>');
+      const currency = $('mCurrency').value.trim().toUpperCase();
+      if (!/^[A-Z0-9]{2,8}$/.test(currency)) throw new Error('Currency must be a code such as EUR or USD');
+      const days = parseInt($('mDays').value, 10);
+      if (!(days > 0 && days <= 3650)) throw new Error('Valid days must be 1–3650');
+      const kinds = $('mKinds').value.split(',').map(s => s.trim()).filter(Boolean);
+      const allowed = ['unilateral', 'bilateral', 'multilateral', 'purchase'];
+      for (const kd of kinds) if (!allowed.includes(kd)) throw new Error(`unknown kind "${kd}"`);
+      const scope = { kinds };
+      const schemas = $('mSchemas').value.split(',').map(s => s.trim()).filter(Boolean);
+      if (schemas.length) scope.schemas = schemas;
+      const limits = {};
+      const max = parseAmount('mMax', currency);
+      if (max) limits.max_amount = max;
+      const cp = $('mCounter').value.trim();
+      if (cp) limits.counterparties = cp === 'any' ? 'any' : cp.split(',').map(s => s.trim()).filter(Boolean);
+      const confirmBlock = {};
+      const above = parseAmount('mAbove', currency);
+      if (above) confirmBlock.above = above;
+      const now = new Date();
+      const payload = {
+        version: 1, principal: k.key_id, agent, scope, limits, confirm: confirmBlock,
+        valid_from: isoSeconds(now), valid_until: isoSeconds(new Date(now.getTime() + days * 86400000))
+      };
+      const mandate_id = await sha256Prefixed(enc.encode(jcs(payload)));
+      if (!confirm(`Sign a mandate for agent ${shortId(agent)}?\nIt can sign for you within these limits for ${days} days.`)) return;
+      const signature = await signBytes(k.signing_secret_hex, enc.encode(`NOTARY-v1/mandate\0${mandate_id}`));
+      const body = { mandate_id, ...payload, signature };
+      const { status, data } = await signedFetch('POST', '/v1/mandates', body);
+      if (showResult('mandatesOut', status, data)) download(`mandate-${mandate_id.slice(7, 19)}.json`, body);
+    }));
+    async function loadMandates() {
+      const { status, data } = await signedFetch('GET', '/v1/mandates', null);
+      const list = $('mandatesList');
+      list.replaceChildren();
+      if (!showResult('mandatesOut', status, data)) return;
+      setOut('mandatesOut', '');
+      if (!data.mandates.length) { list.append(el('p', { class: 'hint' }, 'No mandates yet.')); return; }
+      for (const item of data.mandates) {
+        const m = item.mandate || {};
+        const mid = m.mandate_id || '';
+        const card = el('div', { class: 'card' },
+          el('div', {}, el('strong', { class: 'mono' }, mid || '(mandate)'), ' ',
+            el('span', { class: item.revoked_at ? 'badge err' : 'badge ok' }, item.revoked_at ? `revoked ${item.revoked_at}` : 'active')),
+          el('p', { class: 'hint' }, `principal ${shortId(m.principal)} → agent ${shortId(m.agent)} · until ${m.valid_until || '?'}`),
+          el('pre', {}, JSON.stringify(m, null, 2)));
+        if (!item.revoked_at && mid && currentKey && m.principal === currentKey.key_id) {
+          card.append(el('button', {
+            class: 'danger', onclick: run('mandatesOut', async () => {
+              if (!confirm('Revoke this mandate? The agent loses its authority immediately. This cannot be undone.')) return;
+              const sig = await signBytes(requireKey().signing_secret_hex, enc.encode(`NOTARY-v1/mandate-revoke\0${mid}`));
+              const r = await signedFetch('POST', `/v1/mandates/${encodeURIComponent(mid)}/revoke`, { signature: sig });
+              if (showResult('mandatesOut', r.status, r.data)) await loadMandates();
+            })
+          }, 'Revoke mandate'));
+        }
+        list.append(card);
+      }
+    }
+    $('btnMandates').addEventListener('click', run('mandatesOut', loadMandates));
+
+    // ---------- approvals ----------
+    async function loadApprovals() {
+      const { status, data } = await signedFetch('GET', '/v1/approvals/pending', null);
+      const box = $('approvalsList');
+      box.replaceChildren();
+      if (!showResult('approvalsOut', status, data)) return;
+      setOut('approvalsOut', '');
+      if (!data.pending.length) { box.append(el('p', { class: 'hint' }, 'Nothing waiting for you.')); return; }
+      for (const item of data.pending) {
+        const c = item.commitment || {};
+        const label = c.meta && typeof c.meta.label === 'string' ? c.meta.label : '';
+        box.append(el('div', { class: 'card' },
+          el('div', {}, el('strong', { class: 'mono' }, item.commitment_id), c.prev ? el('span', { class: 'badge' }, ' amends ' + shortId(c.prev)) : null),
+          label ? el('p', {}, 'Label: ', label) : null,
+          el('p', { class: 'hint' }, `kind ${c.kind} · created ${item.created_at}`),
+          el('pre', {}, JSON.stringify(c, null, 2)),
+          el('div', { class: 'actions' },
+            el('button', { class: 'secondary', onclick: () => { $('cId').value = item.commitment_id; showTab('commitments'); $('btnLoadCommitment').click(); } }, 'Open'),
+            el('button', {
+              class: 'primary', onclick: run('approvalsOut', async () => {
+                const cid = await commitmentId(c);
+                if (cid !== item.commitment_id) throw new Error('commitment does not match its id — not signing');
+                if (!confirm(`Approve and sign ${shortId(cid)} as principal?`)) return;
+                const sig = await signBytes(requireKey().signing_secret_hex, commitMsg(cid, c.terms_hash, await partiesHash(c)));
+                const r = await signedFetch('POST', cpath(cid, '/signatures'), { signature: sig, signed_by: 'human' });
+                if (showResult('approvalsOut', r.status, r.data)) await loadApprovals();
+              })
+            }, 'Approve and sign'))));
+      }
+    }
+    $('btnApprovals').addEventListener('click', run('approvalsOut', loadApprovals));
+
+    // ---------- chain ----------
+    $('btnChain').addEventListener('click', run('chainOut', async () => {
+      const cid = $('chainCid').value.trim();
+      if (!cid) throw new Error('enter a commitment_id');
+      const { status, data } = await readFetch(cpath(cid, '/chain'));
+      const view = $('chainView');
+      view.replaceChildren();
+      if (!showResult('chainOut', status, data)) return;
+      const rows = Array.isArray(data.chain) ? data.chain : [];
+      if (rows.length) {
+        const t = el('table', {}, el('tr', {}, el('th', {}, '#'), el('th', {}, 'commitment_id'), el('th', {}, 'status'), el('th', {}, '')));
+        rows.forEach((r, i) => {
+          const id = typeof r === 'string' ? r : r.commitment_id;
+          const st = typeof r === 'string' ? '' : (r.status || '');
+          t.append(el('tr', {}, el('td', {}, String(i + 1)), el('td', { class: 'mono' }, id), el('td', {}, st),
+            el('td', {}, id === data.head ? el('span', { class: 'badge ok' }, 'in force') : (id === data.root ? el('span', { class: 'badge' }, 'original') : ''))));
+        });
+        view.append(t);
+      }
+      if ((data.pending_amendments || []).length) {
+        view.append(el('h3', {}, 'Amendments collecting signatures'),
+          ...data.pending_amendments.map(p => el('p', { class: 'mono' }, `${p.commitment_id} · ${p.created_at}`)));
+      }
+      setOut('chainOut', '');
+    }));
+
+    // ---------- verification ----------
+    async function verifyInclusionProof(leafIndex, treeSize, leafHashBytes, proofHexes, rootHex) {
+      if (treeSize === 0 || leafIndex >= treeSize) throw new Error('invalid leaf_index or tree_size');
+      if (treeSize === 1) {
+        if (proofHexes.length !== 0 || toHex(leafHashBytes) !== stripSha(rootHex)) throw new Error('single-leaf inclusion proof mismatch');
+        return;
+      }
+      let fn = BigInt(leafIndex);
+      let sn = BigInt(treeSize - 1);
+      let r = leafHashBytes;
+      for (const pHex of proofHexes) {
+        if (sn === 0n) throw new Error('inclusion proof too long');
+        const p = fromHex(stripSha(pHex));
+        if ((fn & 1n) === 1n || fn === sn) {
+          r = await hashNode(p, r);
+          if ((fn & 1n) === 0n) { while (fn !== 0n && (fn & 1n) === 0n) { fn >>= 1n; sn >>= 1n; } }
+        } else {
+          r = await hashNode(r, p);
+        }
+        fn >>= 1n; sn >>= 1n;
+      }
+      if (sn !== 0n || toHex(r) !== stripSha(rootHex)) throw new Error('inclusion proof does not lead to the checkpoint root');
+    }
+    async function verifyConsistencyProof(firstSize, secondSize, firstRootHex, secondRootHex, proofHexes) {
+      const fr0 = fromHex(stripSha(firstRootHex));
+      const sr0 = fromHex(stripSha(secondRootHex));
+      if (firstSize === 0 || firstSize > secondSize) throw new Error('invalid consistency sizes');
+      if (firstSize === secondSize) {
+        if (proofHexes.length === 0 && toHex(fr0) === toHex(sr0)) return;
+        throw new Error('same tree size but different root');
+      }
+      if (!proofHexes.length) throw new Error('empty consistency proof');
+      const proof = proofHexes.map(h => fromHex(stripSha(h)));
+      let fn = BigInt(firstSize - 1);
+      let sn = BigInt(secondSize - 1);
+      while ((fn & 1n) === 1n) { fn >>= 1n; sn >>= 1n; }
+      let fr, sr, start;
+      if (fn === 0n) { fr = fr0; sr = fr0; start = 0; } else { fr = proof[0]; sr = proof[0]; start = 1; }
+      for (const p of proof.slice(start)) {
+        if (sn === 0n) throw new Error('consistency proof too long');
+        if ((fn & 1n) === 1n || fn === sn) {
+          fr = await hashNode(p, fr);
+          sr = await hashNode(p, sr);
+          if ((fn & 1n) === 0n) { while (fn !== 0n && (fn & 1n) === 0n) { fn >>= 1n; sn >>= 1n; } }
+        } else {
+          sr = await hashNode(sr, p);
+        }
+        fn >>= 1n; sn >>= 1n;
+      }
+      if (sn !== 0n || toHex(fr) !== toHex(fr0) || toHex(sr) !== toHex(sr0)) throw new Error('consistency proof does not match the roots');
+    }
+    function checkpointPayload(cp) {
+      return { version: cp.version ?? 1, notary_id: cp.notary_id, notary_key_id: cp.notary_key_id, tree_size: cp.tree_size, root_hash: cp.root_hash, timestamp: cp.timestamp };
+    }
+    async function verifyCheckpoint(cp, wk) {
+      const payload = checkpointPayload(cp);
+      if (wk.notary_id && payload.notary_id !== wk.notary_id) throw new Error(`checkpoint is from notary "${payload.notary_id}", expected "${wk.notary_id}"`);
+      const key = (wk.public_keys || []).find(k => k.notary_key_id === payload.notary_key_id);
+      if (!key) throw new Error(`checkpoint signed by ${shortId(payload.notary_key_id)}, which is not a published key of this notary`);
+      const ok = await verifySig(key.pubkey, cp.signature, enc.encode(`NOTARY-v1/checkpoint\0${jcs(payload)}`));
+      if (!ok) throw new Error('checkpoint signature is invalid');
+      return payload;
+    }
+    async function mandateIsValid(m) {
+      if (!m || !m.mandate_id || !m.signature) return false;
+      const payload = { ...m };
+      delete payload.mandate_id; delete payload.signature;
+      if ((await sha256Prefixed(enc.encode(jcs(payload)))) !== m.mandate_id) return false;
+      return verifySig(m.principal, m.signature, enc.encode(`NOTARY-v1/mandate\0${m.mandate_id}`));
+    }
+    function loadPinnedWk() {
+      try { return JSON.parse(localStorage.getItem(LS_WK) || 'null'); } catch (_) { return null; }
+    }
+    async function fetchWellKnown() {
+      const res = await fetch('/.well-known/notary');
+      if (!res.ok) throw new Error(`/.well-known/notary returned HTTP ${res.status}`);
+      return res.json();
+    }
+    $('btnFetchWk').addEventListener('click', run('verifyOut', async () => {
+      const wk = await fetchWellKnown();
+      const pinned = loadPinnedWk();
+      let note = '';
+      if (pinned && pinned.wk.notary_id === wk.notary_id) {
+        const known = new Set((pinned.wk.public_keys || []).map(k => k.pubkey));
+        const added = (wk.public_keys || []).filter(k => !known.has(k.pubkey));
+        if (added.length) note = ` Note: ${added.length} key(s) were added since you pinned this notary on ${pinned.at} (normal after a key rotation).`;
+      }
+      localStorage.setItem(LS_WK, JSON.stringify({ at: new Date().toISOString().slice(0, 10), wk }));
+      $('vWellKnown').value = JSON.stringify(wk, null, 2);
+      $('wkPinInfo').textContent = `Keys of ${wk.notary_id} saved in this browser.${note}`;
+    }));
+    $('btnVerify').addEventListener('click', run('verifyOut', async () => {
+      const receipt = parseJsonField('vReceipt', 'Receipt');
+      const commitment = normalizeCommitment(parseJsonField('vCommitment', 'Commitment'));
+      const wk = parseJsonField('vWellKnown', 'Notary keys', true);
+      if (!wk) throw new Error('Notary keys are required: paste the notary\'s /.well-known/notary document or press "Fetch keys from this notary". Without them a receipt only proves it agrees with itself.');
+      const mandates = parseJsonField('vMandates', 'Mandates', true) || [];
+      if (!Array.isArray(mandates)) throw new Error('Mandates must be a JSON array');
+      const termsProof = parseJsonField('vTerms', 'Terms proof', true);
+      const disclosure = parseJsonField('vDisclosure', 'Disclosure proof', true);
+      const lines = [];
+
+      // 1. commitment_id
+      const cid = await commitmentId(commitment);
+      if (cid !== receipt.commitment_id) throw new Error(`commitment_id mismatch: commitment gives ${cid}, receipt says ${receipt.commitment_id}`);
+      lines.push('✓ commitment matches commitment_id');
+
+      // 2. leaf hash
+      const leafHash = await hashLeaf(enc.encode(jcs(receipt.leaf_payload)));
+      if ('sha256:' + toHex(leafHash) !== receipt.leaf_hash) throw new Error('leaf_hash does not match the log entry');
+      if (receipt.leaf_payload && receipt.leaf_payload.commitment_id && receipt.leaf_payload.commitment_id !== cid) throw new Error('the log entry belongs to a different commitment');
+      lines.push(`✓ log entry #${receipt.leaf_index} (${receipt.leaf_payload && receipt.leaf_payload.entry_type})`);
+
+      // 3. inclusion + 4. checkpoint signed by a published notary key
+      const cp = await verifyCheckpoint(receipt.checkpoint, wk);
+      await verifyInclusionProof(receipt.leaf_index, cp.tree_size, leafHash, receipt.inclusion_proof || [], cp.root_hash);
+      lines.push(`✓ entry is in the log of ${cp.notary_id} (tree size ${cp.tree_size}, checkpoint ${cp.timestamp})`);
+      lines.push('✓ checkpoint signed by a published notary key');
+
+      // 5. party signatures
+      const phash = await partiesHash(commitment);
+      const msg = commitMsg(cid, commitment.terms_hash, phash);
+      const signedKeys = [];
+      for (const s of receipt.signatures || []) {
+        if (!commitment.parties.some(p => p.key_id === s.party_key_id)) throw new Error(`signature from a key that is not a party: ${s.party_key_id}`);
+        let signer = s.party_key_id;
+        let how = s.signed_by;
+        if (s.signed_by === 'human' && s.principal) {
+          let linked = false;
+          for (const m of mandates) if (m.principal === s.principal && m.agent === s.party_key_id && await mandateIsValid(m)) linked = true;
+          if (!linked) throw new Error(`principal ${shortId(s.principal)} signed for agent ${shortId(s.party_key_id)}: add the mandate that links them`);
+          signer = s.principal;
+          how = 'principal for agent';
+        }
+        if (!(await verifySig(signer, s.signature, msg))) throw new Error(`invalid signature for ${s.party_key_id}`);
+        if (s.signed_by === 'agent') {
+          const m = mandates.find(x => x.mandate_id === s.mandate_id);
+          if (!s.mandate_id) throw new Error('agent signature without mandate_id');
+          if (!m) throw new Error(`agent ${shortId(s.party_key_id)} signed under mandate ${shortId(s.mandate_id)}: add that mandate to check it`);
+          if (m.agent !== s.party_key_id) throw new Error('mandate belongs to a different agent');
+          if (s.principal && s.principal !== m.principal) throw new Error('signature principal differs from mandate principal');
+          if (!(await mandateIsValid(m))) throw new Error('mandate is not signed by its principal or was altered');
+          how = `agent under mandate of ${shortId(m.principal)}`;
+        }
+        signedKeys.push(s.party_key_id);
+        lines.push(`✓ signature of ${shortId(s.party_key_id)} (${how})`);
+      }
+      const required = commitment.parties.filter(p => p.must_sign).map(p => p.key_id);
+      const missing = required.filter(k => !signedKeys.includes(k));
+      if (missing.length && !(commitment.kind === 'multilateral' && commitment.quorum && signedKeys.length >= commitment.quorum)) {
+        lines.push(`! not yet signed by ${missing.length} required part${missing.length > 1 ? 'ies' : 'y'}: the agreement was pending at this receipt`);
+      }
+
+      // 6. optional terms proof
+      if (termsProof) {
+        const salt = fromHex(String(termsProof.salt || ''));
+        if (salt.length !== 16) throw new Error('terms proof: salt must be 16 bytes');
+        const th = await sha256Prefixed(concat(salt, enc.encode(jcs(termsProof.terms))));
+        if (th !== commitment.terms_hash) throw new Error('terms proof does not match terms_hash');
+        lines.push('✓ terms match terms_hash');
+      }
+      // 7. optional disclosure
+      if (disclosure) {
+        if (!commitment.evidence_root) throw new Error('disclosure given but the commitment has no evidence_root');
+        if (disclosure.evidence_root !== commitment.evidence_root) throw new Error('disclosure is for a different evidence_root');
+        const lh = await hashLeaf(enc.encode(jcs(disclosure.leaf)));
+        if ('sha256:' + toHex(lh) !== disclosure.leaf_hash) throw new Error('disclosed item does not match its leaf_hash');
+        await verifyInclusionProof(disclosure.leaf_index, disclosure.tree_size, lh, disclosure.inclusion_proof || [], disclosure.evidence_root);
+        lines.push('✓ disclosed evidence item belongs to evidence_root');
+      }
+      if ((receipt.timestamp_anchors || []).length || (receipt.checkpoint.timestamp_anchors || []).length) {
+        lines.push('i external timestamp anchors are attached (check them with the timestamp authority\'s tools)');
+      }
+      setOut('verifyOut', 'VALID\n' + lines.join('\n'), 'ok');
+    }));
+
+    // ---------- public log ----------
+    function loadRememberedCp() { try { return JSON.parse(localStorage.getItem(LS_CP) || 'null'); } catch (_) { return null; } }
+    $('btnForgetCp').addEventListener('click', () => { localStorage.removeItem(LS_CP); $('logStatus').replaceChildren(el('p', { class: 'hint' }, 'Remembered checkpoint cleared.')); });
+    $('btnLog').addEventListener('click', run('logOut', async () => {
+      const status = $('logStatus');
+      status.replaceChildren();
+      setOut('logOut', '');
+      const [wk, cpRaw] = await Promise.all([fetchWellKnown(), fetch('/v1/log/checkpoint').then(r => { if (!r.ok) throw new Error(`checkpoint: HTTP ${r.status}`); return r.json(); })]);
+      const pinned = loadPinnedWk();
+      const keys = pinned && pinned.wk.notary_id === wk.notary_id ? pinned.wk : wk;
+      const cp = await verifyCheckpoint(cpRaw, keys);
+      const lines = [el('p', {}, el('span', { class: 'badge ok' }, 'signed'), ` ${cp.notary_id} · tree size ${cp.tree_size} · ${cp.timestamp}`), el('p', { class: 'mono' }, 'root ' + cp.root_hash)];
+      const old = loadRememberedCp();
+      let consistent = true;
+      if (old && old.notary_id === cp.notary_id && old.tree_size > 0) {
+        try {
+          if (cp.tree_size < old.tree_size) throw new Error(`log shrank from ${old.tree_size} to ${cp.tree_size}`);
+          if (cp.tree_size === old.tree_size) {
+            if (cp.root_hash !== old.root_hash) throw new Error('same size, different root');
+          } else {
+            const pr = await fetch(`/v1/log/proof/consistency?from=${old.tree_size}&to=${cp.tree_size}`).then(r => r.json());
+            if (pr.second_root && pr.second_root !== cp.root_hash) throw new Error('proof root differs from the signed checkpoint');
+            await verifyConsistencyProof(old.tree_size, cp.tree_size, old.root_hash, cp.root_hash, pr.consistency_proof || []);
+          }
+          lines.push(el('p', { class: 'ok' }, `✓ consistent with the checkpoint you saw on ${old.seen_at} (size ${old.tree_size})`));
+        } catch (e) {
+          consistent = false;
+          lines.push(el('div', { class: 'notice err' }, `History check FAILED: ${e.message}. The notary may be showing a rewritten log. Keep your receipts and report this checkpoint to independent witnesses.`));
+        }
+      } else {
+        lines.push(el('p', { class: 'hint' }, 'First checkpoint seen in this browser — remembered for the next check.'));
+      }
+      if (consistent) localStorage.setItem(LS_CP, JSON.stringify({ notary_id: cp.notary_id, tree_size: cp.tree_size, root_hash: cp.root_hash, seen_at: new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC' }));
+      if ((cpRaw.witness_cosignatures || []).length) lines.push(el('p', { class: 'hint' }, `${cpRaw.witness_cosignatures.length} witness cosignature(s) attached.`));
+      status.replaceChildren(...lines);
+
+      const from = Math.max(0, cp.tree_size - 20);
+      const ent = await fetch(`/v1/log/entries?from=${from}&to=${cp.tree_size}`).then(r => r.json());
+      const t = el('table', {}, el('tr', {}, el('th', {}, '#'), el('th', {}, 'entry'), el('th', {}, 'subject'), el('th', {}, 'time')));
+      for (const it of (ent.entries || []).slice().reverse()) {
+        const e = it.entry || {};
+        t.append(el('tr', {}, el('td', {}, String(it.leaf_index)), el('td', {}, e.entry_type || '?'),
+          el('td', { class: 'mono' }, shortId(e.commitment_id || e.mandate_id || e.key_id || '')), el('td', {}, e.timestamp || '')));
+      }
+      $('logEntries').replaceChildren(t);
+    }));
+
+    // ---------- init ----------
+    (async () => {
+      try {
+        await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign']);
+        await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
+      } catch (_) { $('cryptoNotice').hidden = false; }
+      try {
+        const saved = localStorage.getItem(LS_KEY);
+        if (saved) currentKey = validateKeyFile(JSON.parse(saved));
+      } catch (_) { currentKey = null; }
+      const pinned = loadPinnedWk();
+      if (pinned) {
+        $('vWellKnown').value = JSON.stringify(pinned.wk, null, 2);
+        $('wkPinInfo').textContent = `Using keys of ${pinned.wk.notary_id} saved on ${pinned.at}.`;
+      }
+      updateKeyUI();
+      const tab = location.hash.slice(1);
+      showTab($('tab-' + tab) ? tab : 'keys');
+    })();
+  </script>
+</body>
+
+</html>

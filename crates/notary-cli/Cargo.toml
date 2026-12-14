@@ -1,0 +1,31 @@
+[package]
+name = "notary-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "notary"
+path = "src/main.rs"
+
+[dependencies]
+notary-core = { path = "../notary-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1.43", features = ["full"] }
+uuid = { version = "1.11", features = ["v4"] }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3.14"
+notary-server = { path = "../notary-server" }
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres"] }

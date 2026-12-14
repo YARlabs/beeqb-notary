@@ -1,0 +1,30 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+deploy/
+docs/
+*.iml
+*.dmg
+
+# Env & secrets (never commit keys/certs)
+.env
+*.sh
+*.key
+*.pem
+*.crt
+*.p12
+
+# Local runtime data
+data/
+
+# Rust backend
+target/
+**/target/
+
+# SDK artifacts
+node_modules/
+__pycache__/
+*.pyc
+.dart_tool/

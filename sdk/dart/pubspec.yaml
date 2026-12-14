@@ -1,0 +1,13 @@
+name: notary_sdk
+version: 0.1.0
+description: Dart SDK for the beeqb notary cryptographic notarization service.
+homepage: https://beeqb.com
+repository: https://github.com/yarlabs/beeqb-notary
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+dependencies:
+  crypto: ^3.0.3
+  cryptography: ^2.7.0
+  http: ^1.2.0
+dev_dependencies:
+  test: ^1.25.0

@@ -1,0 +1,104 @@
+# beeqb notary
+
+> Independent, free, open-source cryptographic notarization service for people, organizations, and AI agents.
+> Website: https://beeqb.com
+> Web Console: https://beeqb.com/app
+> Documentation: https://yar.ink/docs/notary/overview
+> Source Code (Apache-2.0): https://github.com/yarlabs/beeqb-notary
+> Powered by YAR.INK (https://yar.ink)
+
+## What is beeqb notary?
+beeqb notary proves **who agreed to what terms, and not later than when**.
+It acts as an impartial cryptographic notary: it stores content-addressed hashes, Ed25519 signatures, and an append-only RFC 9162 Merkle log of commitments and lifecycle events, issuing portable cryptographic receipts that anyone can verify completely offline without trusting the server after the fact.
+
+## Why do you need it?
+- **AI Agent Accountability & Guardrails:** When AI agents negotiate deals, book services, or make purchases, beeqb notary seals the exact terms and evidence before signing, enforces delegated spending mandates (`limits.max_amount`, `confirm.above`), and pauses with HTTP `422 needs_human` when human principal approval is required.
+- **Tamper-Evident Agreements:** Terms are hashed with a random 16-byte salt (`terms_hash`) and canonicalized with RFC 8785 (JCS). Any change to a single character changes the `commitment_id`.
+- **Privacy by Default (`sealed` mode):** Plaintext terms and attachments stay private. Evidence bundles are encrypted client-side using envelope encryption (AEAD + HPKE X25519) so only the specified parties — and always the human principal — can decrypt them.
+- **Offline & Long-Term Verifiability:** Every receipt contains a signed Merkle checkpoint (`notary_id`, `notary_key_id`, `root_hash`, `tree_size`, `signature`), inclusion proof, party signatures, and optional witness cosignatures / RFC 3161 TSA anchors. Anyone can verify a receipt offline with `notary verify` or `notary_verify`.
+- **Full Agreement Lifecycle & Amendments:** Track `pending` -> `active` -> `fulfilled` / `disputed` / `settled` / `revoked`, or create linked amendments (`prev`) that require all original signers and automatically mark the prior version `amended`.
+
+## What beeqb notary is NOT
+- **Not a payment processor or escrow:** It never holds or transfers money.
+- **Not a dispute arbitrator:** It records that a party filed `disputed` or `settled`, leaving legal/arbitral judgment to humans or courts.
+- **Not a qualified electronic signature (QES) by itself:** Identity is key-based (`ed25519:...`), with optional L1–L3 identity attestations from external providers.
+
+## Commitment Kinds & Storage Modes
+- **Kinds:**
+  - `unilateral`: single-party declaration or acknowledgment.
+  - `bilateral`: two-party agreement (`must_sign: true` for both).
+  - `multilateral`: N-party agreement with a configurable `quorum`.
+  - `purchase`: booking or purchase from an external merchant (merchant key optional).
+- **Storage modes:**
+  - `sealed` (default): client-side HPKE X25519 + AEAD encrypted evidence envelope; principal X25519 key must be included in recipients.
+  - `public`: evidence blob readable by anyone for public commitments.
+  - `self`: hash-only notarization; no evidence blob uploaded to the notary.
+
+## Quick Install: MCP Server (`npx -y notary-mcp`) & Agent Skill
+Private keys never leave `notary-mcp` and are never exposed to the LLM.
+
+### 1. Configure `notary-mcp` via `npx` (recommended, zero-dependency Node.js)
+Add to your MCP config (`claude_desktop_config.json`, `.mcp.json`, Cursor MCP settings, Antigravity, etc.):
+```json
+{
+  "mcpServers": {
+    "beeqb-notary": {
+      "command": "npx",
+      "args": ["-y", "notary-mcp"],
+      "env": {
+        "NOTARY_SERVER_URL": "https://beeqb.com"
+      }
+    }
+  }
+}
+```
+On first use, `notary-mcp` automatically generates an Ed25519 + X25519 keypair at `~/.notary/agent.key` (`0600`) and registers it on `NOTARY_SERVER_URL`.
+Optional env vars: `NOTARY_MCP_KEY_FILE`, `NOTARY_PRINCIPAL_KEY_ID` (`ed25519:...`), `NOTARY_PRINCIPAL_ENC_PUBKEY` (`x25519:...`), `NOTARY_MANDATE_ID`.
+
+### 2. Install the Agent Skill (`SKILL.md`)
+```bash
+# Generic / Codex / Cursor / OpenClaw
+mkdir -p ~/.agents/skills/notary && curl -fsSL https://beeqb.com/skills/notary/SKILL.md -o ~/.agents/skills/notary/SKILL.md
+
+# Claude Code
+mkdir -p ~/.claude/skills/notary && curl -fsSL https://beeqb.com/skills/notary/SKILL.md -o ~/.claude/skills/notary/SKILL.md
+
+# Antigravity
+mkdir -p ~/.gemini/antigravity/skills/notary && curl -fsSL https://beeqb.com/skills/notary/SKILL.md -o ~/.gemini/antigravity/skills/notary/SKILL.md
+```
+
+### 3. Alternative: Native Rust CLI & MCP
+```bash
+git clone https://github.com/yarlabs/beeqb-notary && cd beeqb-notary
+cargo install --path crates/notary-cli
+cargo install --path crates/notary-mcp
+```
+
+### Available MCP Tools
+- `notary_prepare_commitment` — canonicalize terms, seal evidence with HPKE X25519, upload envelope, and return `commitment_id` + `commitment` (supports `prev` for amendments).
+- `notary_sign_or_propose` — sign with the local Ed25519 key and submit; handles mandate checks and returns `needs_human` if principal approval is required.
+- `notary_status` — fetch current commitment state and signature count.
+- `notary_receipt` — fetch signed receipt + Merkle inclusion proof.
+- `notary_chain` — inspect full amendment chain (`root` -> `head` -> `pending_amendments`).
+- `notary_record_event` — record `fulfilled`, `disputed`, `settled`, or `revoke`.
+- `notary_verify` — offline cryptographic verification of receipt, checkpoint, inclusion proof, and party/mandate signatures.
+
+## HTTP API Reference (`https://beeqb.com`)
+- `GET /.well-known/notary` — notary identity, active public keys, supported versions, clock skew, rate limits.
+- `GET /healthz`, `GET /readyz`, `GET /metrics` — health, PostgreSQL readiness + Merkle `tree_size`, Prometheus metrics.
+- `POST /v1/keys`, `POST /v1/keys/{id}/rotate`, `POST /v1/keys/{id}/revoke`, `POST /v1/keys/{id}/attest`
+- `GET, POST /v1/mandates`, `POST /v1/mandates/{id}/revoke`, `GET /v1/approvals/pending`
+- `POST /v1/commitments`, `GET /v1/commitments/{id}`, `GET /v1/commitments/{id}/receipt`, `GET /v1/commitments/{id}/chain`
+- `POST /v1/commitments/{id}/signatures`, `POST /v1/commitments/{id}/events`, `GET /v1/commitments/{id}/stream` (SSE)
+- `GET, PUT /v1/evidence/{id}` (up to 50 MiB), `POST /v1/commitments/{id}/verify-disclosure`
+- `GET /v1/log/checkpoint`, `GET /v1/log/entries`, `GET /v1/log/proof/inclusion`, `GET /v1/log/proof/consistency`, `POST /v1/log/witness`
+- `GET, POST /v1/federation/peers`, `POST /v1/federation/cosign`, `POST /v1/federation/verify-receipt`
+- `GET /llm.txt`, `GET /llms.txt`, `GET /skills/notary/SKILL.md`
+
+## SDKs & Self-Hosting
+- **SDKs in repo:** Rust (`crates/notary-core`, `sdks/rust`), TypeScript (`sdks/typescript`), Python (`sdks/python`), Dart/Flutter (`sdks/dart`).
+- **Self-host your own federated node:**
+  ```bash
+  git clone https://github.com/yarlabs/beeqb-notary && cd beeqb-notary
+  docker compose --profile server up --build -d
+  ```
