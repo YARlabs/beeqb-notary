@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{SubsecRound, Utc};
 use notary_core::jcs::canonicalize_struct;
 use notary_core::keys::{
     SigningKeyPair, sign_checkpoint, sign_federation_cosignature, sign_http_request,
@@ -190,7 +190,7 @@ impl NotarySigner for LocalDevSigner {
             notary_key_id: guard.active_key.key_id(),
             tree_size,
             root_hash,
-            timestamp: Utc::now(),
+            timestamp: Utc::now().trunc_subsecs(6),
         };
         let jcs = canonicalize_struct(&payload)?;
         let signature = sign_checkpoint(&guard.active_key, &jcs);
@@ -354,7 +354,7 @@ impl NotarySigner for KmsHttpSigner {
             notary_key_id: self.active_key_id(),
             tree_size,
             root_hash,
-            timestamp: Utc::now(),
+            timestamp: Utc::now().trunc_subsecs(6),
         };
         let jcs = canonicalize_struct(&payload)?;
         let signature = self.sign_bytes("NOTARY-v1/checkpoint", &jcs).await?;
