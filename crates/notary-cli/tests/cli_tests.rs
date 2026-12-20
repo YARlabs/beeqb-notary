@@ -275,6 +275,7 @@ async fn cli_binary_live_server_full_flow() {
         tsa_url: None,
         rate_limit_per_min: 1000,
         webhook_allow_private: false,
+        federation_sync_interval_sec: 0,
     };
     let state = init_state(config).await.unwrap();
     let app = build_app(state.clone());
@@ -482,6 +483,264 @@ async fn cli_binary_live_server_full_flow() {
         "revoke".into(),
     ]);
     assert_eq!(k_rev["key_id"], p_kid);
+
+    state.pool.close().await;
+    let _ = sqlx::query(&format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}'"
+    ))
+    .execute(&admin_pool)
+    .await;
+    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name}"))
+        .execute(&admin_pool)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_witness_runner_and_quorum_verify_e2e() {
+    use notary_server::api::build_app;
+    use notary_server::config::ServerConfig;
+    use notary_server::init_state;
+    use sqlx::postgres::PgPoolOptions;
+
+    const ADMIN_DB_URL: &str = "postgres://notary:notary@127.0.0.1:5433/notary";
+    let db_name = format!("notary_cli_wit_{}", uuid::Uuid::new_v4().simple());
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(ADMIN_DB_URL)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE DATABASE {db_name}"))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let config = ServerConfig {
+        notary_id: "notary.cli.wit".into(),
+        bind_addr: "127.0.0.1:0".into(),
+        database_url: format!("postgres://notary:notary@127.0.0.1:5433/{db_name}"),
+        log_dir: dir.path().join("log"),
+        evidence_dir: dir.path().join("evidence"),
+        evidence_s3_uri: None,
+        kms_key_id: None,
+        kms_endpoint: None,
+        kms_pubkey: None,
+        dev_signing_key: None,
+        admin_token: Some("cli-wit-admin".into()),
+        cleanup_interval_sec: 300,
+        checkpoint_interval_ms: 1000,
+        default_storage_mode: StorageMode::Sealed,
+        max_clock_skew_sec: 120,
+        tsa_url: None,
+        rate_limit_per_min: 1000,
+        webhook_allow_private: false,
+        federation_sync_interval_sec: 0,
+    };
+    let state = init_state(config).await.unwrap();
+    let app = build_app(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let server_url = format!("http://{addr}");
+    let bin = env!("CARGO_BIN_EXE_notary");
+
+    let run_cli = |args: Vec<String>| -> serde_json::Value {
+        let out = std::process::Command::new(bin)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cli failed {:?}\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let alice_kf = dir.path().join("alice.json");
+    let wit_kf = dir.path().join("witness.json");
+    let state_file = dir.path().join("witness-state.json");
+    let wk_file = dir.path().join("well_known.json");
+    let witnesses_file = dir.path().join("witnesses.json");
+    let terms_file = dir.path().join("terms.json");
+    let parties_file = dir.path().join("parties.json");
+    let com1 = dir.path().join("c1.json");
+    let rec1 = dir.path().join("r1.json");
+    let com2 = dir.path().join("c2.json");
+    let rec2 = dir.path().join("r2.json");
+
+    let alice_gen = run_cli(vec![
+        "--key-file".into(),
+        alice_kf.to_str().unwrap().into(),
+        "keys".into(),
+        "generate".into(),
+    ]);
+    let alice_kid = alice_gen["key_id"].as_str().unwrap().to_string();
+    let wit_gen = run_cli(vec![
+        "--key-file".into(),
+        wit_kf.to_str().unwrap().into(),
+        "keys".into(),
+        "generate".into(),
+    ]);
+    let wit_kid = wit_gen["key_id"].as_str().unwrap().to_string();
+
+    run_cli(vec![
+        "--server".into(),
+        server_url.clone(),
+        "--key-file".into(),
+        alice_kf.to_str().unwrap().into(),
+        "keys".into(),
+        "register".into(),
+    ]);
+
+    // Register witness via CLI
+    run_cli(vec![
+        "--server".into(),
+        server_url.clone(),
+        "witness".into(),
+        "register".into(),
+        "--witness-id".into(),
+        "cli-w1".into(),
+        "--pubkey".into(),
+        wit_kid,
+        "--admin-token".into(),
+        "cli-wit-admin".into(),
+    ]);
+
+    // Save well-known and witnesses allowlist for offline verification
+    let wk_text = reqwest::get(format!("{server_url}/.well-known/notary"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    std::fs::write(&wk_file, wk_text).unwrap();
+    let wit_list = run_cli(vec![
+        "--server".into(),
+        server_url.clone(),
+        "witness".into(),
+        "list".into(),
+    ]);
+    std::fs::write(&witnesses_file, serde_json::to_string(&wit_list).unwrap()).unwrap();
+
+    std::fs::write(
+        &parties_file,
+        serde_json::to_string(
+            &json!([{ "key_id": alice_kid, "role": "issuer", "must_sign": true }]),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // First commitment + witness run (bootstrap)
+    std::fs::write(&terms_file, r#"{"deal":1}"#).unwrap();
+    run_cli(vec![
+        "--server".into(),
+        server_url.clone(),
+        "--key-file".into(),
+        alice_kf.to_str().unwrap().into(),
+        "commit".into(),
+        "--kind".into(),
+        "unilateral".into(),
+        "--storage-mode".into(),
+        "public".into(),
+        "--terms".into(),
+        terms_file.to_str().unwrap().into(),
+        "--parties".into(),
+        parties_file.to_str().unwrap().into(),
+        "--out-commitment".into(),
+        com1.to_str().unwrap().into(),
+        "--out-receipt".into(),
+        rec1.to_str().unwrap().into(),
+        "--out-terms-proof".into(),
+        dir.path().join("tp1.json").to_str().unwrap().into(),
+    ]);
+    let w_run1 = run_cli(vec![
+        "--server".into(),
+        server_url.clone(),
+        "--key-file".into(),
+        wit_kf.to_str().unwrap().into(),
+        "witness".into(),
+        "run".into(),
+        "--witness-id".into(),
+        "cli-w1".into(),
+        "--state-file".into(),
+        state_file.to_str().unwrap().into(),
+        "--once".into(),
+    ]);
+    assert_eq!(w_run1["status"], "cosigned");
+
+    // Second commitment + witness run (verifies RFC 9162 consistency proof)
+    std::fs::write(&terms_file, r#"{"deal":2}"#).unwrap();
+    let r2_val = run_cli(vec![
+        "--server".into(),
+        server_url.clone(),
+        "--key-file".into(),
+        alice_kf.to_str().unwrap().into(),
+        "commit".into(),
+        "--kind".into(),
+        "unilateral".into(),
+        "--storage-mode".into(),
+        "public".into(),
+        "--terms".into(),
+        terms_file.to_str().unwrap().into(),
+        "--parties".into(),
+        parties_file.to_str().unwrap().into(),
+        "--out-commitment".into(),
+        com2.to_str().unwrap().into(),
+        "--out-receipt".into(),
+        rec2.to_str().unwrap().into(),
+        "--out-terms-proof".into(),
+        dir.path().join("tp2.json").to_str().unwrap().into(),
+    ]);
+    let cid2 = r2_val["commitment_id"].as_str().unwrap();
+    let w_run2 = run_cli(vec![
+        "--server".into(),
+        server_url.clone(),
+        "--key-file".into(),
+        wit_kf.to_str().unwrap().into(),
+        "witness".into(),
+        "run".into(),
+        "--witness-id".into(),
+        "cli-w1".into(),
+        "--state-file".into(),
+        state_file.to_str().unwrap().into(),
+        "--once".into(),
+    ]);
+    assert_eq!(w_run2["status"], "cosigned");
+
+    // Fetch cosigned receipt for cid2 and verify offline with --witnesses --min-witnesses 1
+    let client = notary_cli::client::NotaryHttpClient::new(&server_url);
+    let alice_sig_key = KeyFile::load(&alice_kf).unwrap().signing_key().unwrap();
+    let (st, rec2_cosigned) = client
+        .signed_json(
+            &alice_sig_key,
+            "GET",
+            &format!("/v1/commitments/{cid2}/receipt"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    std::fs::write(&rec2, serde_json::to_string(&rec2_cosigned).unwrap()).unwrap();
+
+    let ver = run_cli(vec![
+        "verify".into(),
+        rec2.to_str().unwrap().into(),
+        "--commitment".into(),
+        com2.to_str().unwrap().into(),
+        "--notary-keys".into(),
+        wk_file.to_str().unwrap().into(),
+        "--witnesses".into(),
+        witnesses_file.to_str().unwrap().into(),
+        "--min-witnesses".into(),
+        "1".into(),
+    ]);
+    assert_eq!(ver["verified_witnesses"], json!(["cli-w1"]));
 
     state.pool.close().await;
     let _ = sqlx::query(&format!(

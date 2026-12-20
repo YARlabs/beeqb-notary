@@ -10,6 +10,7 @@ pub mod sequencer;
 pub mod signer;
 pub mod tsa;
 pub mod webhooks;
+pub mod witness_worker;
 
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ use crate::sequencer::SequencerHandle;
 use crate::signer::{KmsHttpSigner, LocalDevSigner, NotarySigner};
 use crate::tsa::spawn_tsa_worker;
 use crate::webhooks::spawn_webhook_worker;
+use crate::witness_worker::spawn_federation_sync_worker;
 
 pub async fn init_state(config: ServerConfig) -> Result<AppState, ApiError> {
     let pool = PgPoolOptions::new()
@@ -89,6 +91,12 @@ pub async fn init_state(config: ServerConfig) -> Result<AppState, ApiError> {
         sequencer.sse_tx.subscribe(),
     );
     spawn_cleanup_worker(pool.clone(), config.cleanup_interval_sec);
+    spawn_federation_sync_worker(
+        pool.clone(),
+        Arc::clone(&sequencer),
+        Arc::clone(&signer),
+        config.federation_sync_interval_sec,
+    );
 
     Ok(AppState {
         config,

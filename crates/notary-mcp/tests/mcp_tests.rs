@@ -49,6 +49,7 @@ async fn mcp_tools_prepare_sign_needs_human_verify_and_no_key_leak() {
         tsa_url: None,
         rate_limit_per_min: 1000,
         webhook_allow_private: false,
+        federation_sync_interval_sec: 0,
     };
     let state = init_state(config).await.unwrap();
     let app = build_app(state.clone());

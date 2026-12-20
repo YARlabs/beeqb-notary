@@ -2,25 +2,27 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
-use chrono::{Duration, Utc};
+use chrono::{Duration, SubsecRound, Utc};
 use clap::{Parser, Subcommand};
 use notary_cli::client::NotaryHttpClient;
 use notary_cli::keystore::{KeyFile, default_key_path};
-use notary_cli::verify_files;
+use notary_cli::verify_files_with_witnesses;
+use notary_core::c2sp::{format_c2sp_checkpoint_body, sign_c2sp_cosignature_v1};
 use notary_core::envelope::{Recipient, seal_evidence};
-use notary_core::jcs::compute_terms_hash;
+use notary_core::jcs::{canonicalize_struct, compute_terms_hash, parse_sha256_prefixed};
 use notary_core::keys::{
     sign_commitment, sign_event, sign_key_revocation, sign_key_rotation, sign_mandate,
-    sign_mandate_revocation,
+    sign_mandate_revocation, sign_witness_checkpoint_at, verify_checkpoint_signature,
 };
-use notary_core::merkle::EvidenceBundle;
+use notary_core::merkle::{EvidenceBundle, verify_consistency_proof};
 use notary_core::types::{
-    CommitmentKind, CommitmentPayload, EventType, IdentityLevel, MandateConfirm, MandateLimits,
-    MandatePayload, MandateScope, MoneyAmount, PROTOCOL_VERSION, Party, SignedBy, SignedMandate,
-    StorageMode,
+    Checkpoint, CommitmentKind, CommitmentPayload, EventType, IdentityLevel, MandateConfirm,
+    MandateLimits, MandatePayload, MandateScope, MoneyAmount, NotaryPublicKeyInfo,
+    PROTOCOL_VERSION, Party, SignedBy, SignedMandate, StorageMode, WellKnownNotary,
 };
 use rand::RngCore;
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -119,6 +121,12 @@ enum Commands {
         mandates: Option<PathBuf>,
         #[arg(long)]
         disclosure: Option<PathBuf>,
+        /// Trusted witness allowlist file (`GET /v1/log/witnesses` JSON or bare array).
+        #[arg(long)]
+        witnesses: Option<PathBuf>,
+        /// Minimum number of valid trusted witness cosignatures required (defaults to 1 when --witnesses is given).
+        #[arg(long)]
+        min_witnesses: Option<usize>,
         /// Terms proof written by `notary commit`: checks that terms + salt give terms_hash.
         #[arg(long)]
         terms_proof: Option<PathBuf>,
@@ -127,6 +135,48 @@ enum Commands {
         #[arg(long)]
         trust_receipt_key: bool,
     },
+    Witness {
+        #[command(subcommand)]
+        action: WitnessCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum WitnessCmd {
+    List,
+    Register {
+        #[arg(long)]
+        witness_id: String,
+        #[arg(long)]
+        pubkey: String,
+        #[arg(long)]
+        endpoint_url: Option<String>,
+        #[arg(long, env = "NOTARY_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+    },
+    Revoke {
+        witness_id: String,
+        #[arg(long, env = "NOTARY_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+    },
+    Run {
+        #[arg(long)]
+        witness_id: String,
+        #[arg(long)]
+        state_file: PathBuf,
+        #[arg(long, default_value_t = 60)]
+        interval_sec: u64,
+        #[arg(long)]
+        once: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WitnessRunnerState {
+    notary_id: String,
+    pinned_public_keys: Vec<NotaryPublicKeyInfo>,
+    last_tree_size: u64,
+    last_root_hash: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -184,6 +234,8 @@ async fn main() -> Result<()> {
             notary_keys,
             mandates,
             disclosure,
+            witnesses,
+            min_witnesses,
             terms_proof,
             trust_receipt_key,
         } => {
@@ -193,12 +245,15 @@ async fn main() -> Result<()> {
                      (or a list of its public keys). Use --trust-receipt-key only for a self-check."
                 );
             }
-            let report = verify_files(
+            let min_w = min_witnesses.unwrap_or(if witnesses.is_some() { 1 } else { 0 });
+            let report = verify_files_with_witnesses(
                 &receipt,
                 &commitment,
                 notary_keys.as_deref(),
                 mandates.as_deref(),
                 disclosure.as_deref(),
+                witnesses.as_deref(),
+                min_w,
             )?;
             let mut report = serde_json::to_value(&report)?;
             report["notary_key_pinned"] = json!(notary_keys.is_some());
@@ -210,6 +265,64 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             return Ok(());
         }
+        Commands::Witness { action } => match action {
+            WitnessCmd::List => {
+                let (st, val) = client.unsigned_get("/v1/log/witnesses").await?;
+                NotaryHttpClient::ensure_ok(st, &val)?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            WitnessCmd::Register {
+                witness_id,
+                pubkey,
+                endpoint_url,
+                admin_token,
+            } => {
+                let body = json!({
+                    "witness_id": witness_id,
+                    "pubkey": pubkey,
+                    "endpoint_url": endpoint_url,
+                });
+                let (st, val) = client
+                    .admin_json(
+                        "POST",
+                        "/v1/log/witnesses",
+                        admin_token.as_deref(),
+                        Some(&body),
+                    )
+                    .await?;
+                NotaryHttpClient::ensure_ok(st, &val)?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            WitnessCmd::Revoke {
+                witness_id,
+                admin_token,
+            } => {
+                let path = format!("/v1/log/witnesses/{witness_id}");
+                let (st, val) = client
+                    .admin_json("DELETE", &path, admin_token.as_deref(), None)
+                    .await?;
+                NotaryHttpClient::ensure_ok(st, &val)?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            WitnessCmd::Run {
+                witness_id,
+                state_file,
+                interval_sec,
+                once,
+            } => {
+                let kf = KeyFile::load(&key_path)?;
+                let sig_key = kf.signing_key()?;
+                loop {
+                    let result =
+                        witness_sync_once(&client, &sig_key, &witness_id, &state_file).await?;
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                    if once {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(interval_sec.max(1))).await;
+                }
+            }
+        },
         Commands::Keys { action } => match action {
             KeysCmd::Generate => {
                 let kf = KeyFile::generate();
@@ -623,4 +736,146 @@ fn write_private(path: &std::path::Path, data: &str) -> Result<()> {
     }
     opts.open(path)?.write_all(data.as_bytes())?;
     Ok(())
+}
+
+fn write_private_atomic(path: &std::path::Path, data: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    write_private(&tmp, data)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+async fn witness_sync_once(
+    client: &NotaryHttpClient,
+    sig_key: &notary_core::keys::SigningKeyPair,
+    witness_id: &str,
+    state_file: &std::path::Path,
+) -> Result<Value> {
+    let mut state: WitnessRunnerState = if state_file.exists() {
+        serde_json::from_str(&fs::read_to_string(state_file)?)?
+    } else {
+        let (st, wk_val) = client.unsigned_get("/.well-known/notary").await?;
+        NotaryHttpClient::ensure_ok(st, &wk_val)?;
+        let wk: WellKnownNotary = serde_json::from_value(wk_val)?;
+        WitnessRunnerState {
+            notary_id: wk.notary_id,
+            pinned_public_keys: wk.public_keys,
+            last_tree_size: 0,
+            last_root_hash: None,
+        }
+    };
+
+    let (st, cp_val) = client.unsigned_get("/v1/log/checkpoint").await?;
+    NotaryHttpClient::ensure_ok(st, &cp_val)?;
+    let cp: Checkpoint = serde_json::from_value(cp_val)?;
+
+    if cp.payload.notary_id != state.notary_id {
+        bail!(
+            "checkpoint notary_id '{}' does not match pinned '{}'",
+            cp.payload.notary_id,
+            state.notary_id
+        );
+    }
+    let Some(pk) = state
+        .pinned_public_keys
+        .iter()
+        .find(|k| k.notary_key_id == cp.payload.notary_key_id)
+    else {
+        bail!(
+            "checkpoint signed by unknown notary_key_id '{}'",
+            cp.payload.notary_key_id
+        );
+    };
+    let cp_jcs = canonicalize_struct(&cp.payload)?;
+    verify_checkpoint_signature(&pk.pubkey, &cp_jcs, &cp.signature)?;
+
+    if cp.payload.tree_size == 0 {
+        return Ok(json!({
+            "status": "idle",
+            "reason": "empty_log",
+            "tree_size": 0
+        }));
+    }
+
+    if state.last_tree_size > 0 {
+        if cp.payload.tree_size < state.last_tree_size {
+            bail!(
+                "split-view/rollback detected: tree_size regressed from {} to {}",
+                state.last_tree_size,
+                cp.payload.tree_size
+            );
+        }
+        if cp.payload.tree_size == state.last_tree_size {
+            if state.last_root_hash.as_deref() != Some(cp.payload.root_hash.as_str()) {
+                bail!(
+                    "split-view detected: root_hash changed at tree_size {}",
+                    cp.payload.tree_size
+                );
+            }
+            return Ok(json!({
+                "status": "unchanged",
+                "tree_size": cp.payload.tree_size,
+                "root_hash": cp.payload.root_hash
+            }));
+        }
+        let prev_root_str = state
+            .last_root_hash
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("state file missing last_root_hash"))?;
+        let proof_path = format!(
+            "/v1/log/proof/consistency?from={}&to={}",
+            state.last_tree_size, cp.payload.tree_size
+        );
+        let (pst, proof_val) = client.unsigned_get(&proof_path).await?;
+        NotaryHttpClient::ensure_ok(pst, &proof_val)?;
+        let proof_strs: Vec<String> = proof_val
+            .get("consistency_proof")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let r1 = parse_sha256_prefixed(prev_root_str)?;
+        let r2 = parse_sha256_prefixed(&cp.payload.root_hash)?;
+        let nodes: Vec<[u8; 32]> = proof_strs
+            .iter()
+            .map(|s| parse_sha256_prefixed(s))
+            .collect::<Result<_, _>>()?;
+        verify_consistency_proof(state.last_tree_size, cp.payload.tree_size, &r1, &r2, &nodes)?;
+    }
+
+    let w_ts = Utc::now().trunc_subsecs(6);
+    let sig = sign_witness_checkpoint_at(sig_key, &cp_jcs, w_ts);
+    let c2sp_body = format_c2sp_checkpoint_body(
+        &cp.payload.notary_id,
+        cp.payload.tree_size,
+        &cp.payload.root_hash,
+    )?;
+    let c2sp_sig =
+        sign_c2sp_cosignature_v1(sig_key, witness_id, &c2sp_body, w_ts.timestamp() as u64);
+
+    let body = json!({
+        "tree_size": cp.payload.tree_size,
+        "witness_id": witness_id,
+        "witness_key_id": sig_key.key_id(),
+        "timestamp": w_ts,
+        "signature": sig,
+        "c2sp_signature": c2sp_sig,
+    });
+    let (wst, wval) = client.unsigned_post_json("/v1/log/witness", &body).await?;
+    NotaryHttpClient::ensure_ok(wst, &wval)?;
+
+    state.last_tree_size = cp.payload.tree_size;
+    state.last_root_hash = Some(cp.payload.root_hash.clone());
+    write_private_atomic(state_file, &serde_json::to_string_pretty(&state)?)?;
+
+    Ok(json!({
+        "status": "cosigned",
+        "witness_id": witness_id,
+        "tree_size": cp.payload.tree_size,
+        "root_hash": cp.payload.root_hash,
+        "timestamp": w_ts,
+    }))
 }

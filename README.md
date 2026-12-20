@@ -148,10 +148,35 @@ See [skills/notary/SKILL.md](skills/notary/SKILL.md) for the agent behavioral po
 
 ## Multi-Notary Federation & Witnesses
 
-Each organization or operator runs its own independent `notary-server` instance. Servers do **not** share a database or trust each other's state implicitly:
+Each organization or operator runs its own independent `notary-server` instance. Servers do **not** share a database or trust each other's state implicitly.
+
+### Independent Witnesses (Allowlist + Quorum + C2SP)
+1. **Register, edit, or revoke a witness (admin):** authorized witnesses are stored in the `witnesses` allowlist via `POST /v1/log/witnesses` (requires `X-Notary-Admin-Token`; upsert by `witness_id` updates `pubkey`/`endpoint_url` and re-activates), listed via `GET /v1/log/witnesses`, and revoked via `DELETE /v1/log/witnesses/{id}` (also manageable in the Web Console at `/app#log`).
+2. **Run an external witness (`notary witness run`):**
+   ```bash
+   notary --key-file ~/.notary/witness.key keys generate
+   # Register pubkey on the target notary (admin)
+   notary --server https://beeqb.com witness register \
+     --witness-id witness-1 --pubkey ed25519:... --admin-token "$NOTARY_ADMIN_TOKEN"
+   # Poll checkpoints, verify pinned keys & RFC 9162 consistency proofs, push timestamp-bound + C2SP cosignatures
+   notary --server https://beeqb.com --key-file ~/.notary/witness.key witness run \
+     --witness-id witness-1 --state-file ~/.notary/witness-state.json --interval-sec 60
+   ```
+   A custom external service can follow the same protocol: pin `/.well-known/notary`, poll `GET /v1/log/checkpoint`, verify `GET /v1/log/proof/consistency?from=<last>&to=<new>`, sign `NOTARY-v1/witness\0<JCS(CheckpointPayload)>\0<timestamp_rfc3339>`, and POST to `POST /v1/log/witness` (optional `c2sp_signature` supported).
+3. **C2SP `tlog-checkpoint` / `signed-note` endpoint:** `GET /v1/log/checkpoint.txt` serves the latest checkpoint in standard C2SP signed-note format (`X-Notary-C2sp-Vkey` response header carries the verifier key) together with any attached `cosignature/v1` witness signatures, ready for external public witness networks such as Omniwitness.
+4. **Offline quorum verification:**
+   ```bash
+   curl -s https://beeqb.com/v1/log/witnesses > witnesses.json
+   notary verify receipt.json --commitment commitment.json \
+     --notary-keys notary-keys.json --witnesses witnesses.json --min-witnesses 1
+   ```
+   Witness signatures are bound to `timestamp` (`NOTARY-v1/witness\0<jcs>\0<rfc3339_micros>`), and `POST /v1/log/witness` rejects unregistered/revoked witnesses (`403`), key mismatches (`403`), stale timestamps (`401`), and tampered timestamps (`401`).
+
+### Multi-Notary Federation & Active Sync
 1. A peer's `/.well-known/notary` document is registered via `POST /v1/federation/peers` (protected by `X-Notary-Admin-Token`).
-2. Cross-notary checkpoint anchoring (`POST /v1/federation/cosign`) verifies the peer's Ed25519 checkpoint signature and RFC 9162 `consistency_proof` against previously anchored checkpoints (rejecting split-view equivocation with `409`), then signs a `NOTARY-v1/federation\0` cosignature and records it in the local Merkle log.
-3. Mutual receipt verification (`POST /v1/federation/verify-receipt`) validates both the issuing notary's receipt/inclusion proof and any peer cosignatures.
+2. Cross-notary checkpoint anchoring (`POST /v1/federation/cosign`) strictly rejects rollbacks (`tree_size < last_size`, `409`), equivocation at the same size (`409`), and advancing `tree_size` without an RFC 9162 `consistency_proof` (`400 consistency_proof_required`). Valid checkpoints are cosigned (`NOTARY-v1/federation\0`) and recorded in the local Merkle log.
+3. Setting `NOTARY_FEDERATION_SYNC_INTERVAL_SEC` (e.g., `60`) enables the background sync worker that polls registered peers with `endpoint_url`, verifies consistency proofs, anchors checkpoints locally, and pushes timestamp-bound witness cosignatures back to each peer's `/v1/log/witness`.
+4. Mutual receipt verification (`POST /v1/federation/verify-receipt`) validates both the issuing notary's receipt/inclusion proof and any peer cosignatures.
 
 ---
 
@@ -179,8 +204,11 @@ Each organization or operator runs its own independent `notary-server` instance.
 | `POST` | `/v1/commitments/{id}/verify-disclosure` | Public | Verify selective disclosure Merkle proof |
 | `PUT/GET` | `/v1/evidence/{id}` | Signed (or Public) | Upload or fetch `sealed`/`escrowed`/`public` evidence |
 | `GET` | `/v1/log/checkpoint`, `/entries` | Public | Latest signed checkpoint and log entries |
+| `GET` | `/v1/log/checkpoint.txt` | Public | Latest checkpoint as C2SP `signed-note` (`tlog-checkpoint` + `cosignature/v1`) |
 | `GET` | `/v1/log/proof/inclusion`, `/consistency` | Public | RFC 9162 inclusion and consistency proofs |
-| `POST` | `/v1/log/witness` | Public (Signed payload) | Attach independent witness cosignature |
+| `GET/POST` | `/v1/log/witnesses` | Admin (POST) | List or register authorized witnesses in allowlist |
+| `DELETE` | `/v1/log/witnesses/{id}` | Admin | Revoke an authorized witness |
+| `POST` | `/v1/log/witness` | Allowlisted Witness (Signed) | Attach timestamp-bound (+ optional C2SP) witness cosignature |
 | `GET/POST` | `/v1/federation/peers` | Admin (POST) | List or register federated peer notaries |
 | `POST` | `/v1/federation/cosign`, `/verify-receipt` | Public (Signed payloads) | Cross-notary checkpoint cosigning and mutual verification |
 

@@ -1668,8 +1668,14 @@ pub async fn fetch_receipt_for_commitment(
     let cp_row: Option<CheckpointRow> =
         sqlx::query_as(
             "SELECT tree_size, notary_id, root_hash, timestamp, notary_key_id, signature, witness_cosignatures_json, anchors_json
-             FROM checkpoints ORDER BY tree_size DESC LIMIT 1",
+             FROM checkpoints
+             WHERE tree_size > $1
+             ORDER BY (jsonb_array_length(witness_cosignatures_json) > 0) DESC,
+                      (jsonb_array_length(anchors_json) > 0) DESC,
+                      tree_size DESC
+             LIMIT 1",
         )
+        .bind(target_leaf_index as i64)
         .fetch_optional(pool)
         .await?;
     let cp = match cp_row {
@@ -1740,6 +1746,9 @@ pub async fn fetch_receipt_for_commitment(
         )
         .collect();
 
+    let witness_cosignatures = cp.witness_cosignatures.clone();
+    let timestamp_anchors = cp.timestamp_anchors.clone();
+
     Ok(Receipt {
         version: PROTOCOL_VERSION,
         notary_id: signer.notary_id().to_string(),
@@ -1752,8 +1761,8 @@ pub async fn fetch_receipt_for_commitment(
         inclusion_proof,
         checkpoint: cp,
         signatures,
-        witness_cosignatures: Vec::new(),
-        timestamp_anchors: Vec::new(),
+        witness_cosignatures,
+        timestamp_anchors,
     })
 }
 

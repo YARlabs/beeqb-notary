@@ -52,6 +52,7 @@ async fn rust_sdk_full_e2e_flow_against_live_server() {
         tsa_url: None,
         rate_limit_per_min: 1000,
         webhook_allow_private: false,
+        federation_sync_interval_sec: 0,
     };
     let state = init_state(config).await.unwrap();
     let app = build_app(state.clone());

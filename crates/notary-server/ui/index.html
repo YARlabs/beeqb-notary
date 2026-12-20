@@ -538,6 +538,19 @@
         <div class="row">
           <div class="field"><label for="vDisclosure">Disclosure proof — checks one disclosed evidence item against
               evidence_root</label><textarea id="vDisclosure"></textarea></div>
+          <div class="field">
+            <label for="vWitnesses">Trusted witnesses (JSON array or <code>/v1/log/witnesses</code>)</label>
+            <textarea id="vWitnesses" placeholder='{"witnesses": []}'></textarea>
+          </div>
+        </div>
+        <div class="row">
+          <div class="field">
+            <label for="vMinWitnesses">Minimum trusted witnesses required</label>
+            <input id="vMinWitnesses" type="number" min="0" value="0" />
+          </div>
+          <div class="actions" style="align-items:flex-end;">
+            <button class="secondary" id="btnFetchWitnesses">Fetch witnesses from this notary</button>
+          </div>
         </div>
         <button class="primary" id="btnVerify">Verify</button>
         <pre id="verifyOut" aria-live="polite"></pre>
@@ -559,6 +572,30 @@
         <h3>Latest entries</h3>
         <div id="logEntries"></div>
         <pre id="logOut" aria-live="polite"></pre>
+      </div>
+
+      <div class="card">
+        <h2>Trusted witnesses</h2>
+        <p class="hint">Independent observers that cosign this server's checkpoints (never private contract terms).
+          C2SP <code>signed-note</code> checkpoint: <a href="/v1/log/checkpoint.txt" target="_blank" rel="noopener"><code>/v1/log/checkpoint.txt</code></a>.
+          To become a witness, generate a key with <code>notary keys generate</code>, ask the node admin to add it below, and run <code>notary witness run</code>.</p>
+        <div class="actions">
+          <button class="secondary" id="btnRefreshWitnesses">Refresh witnesses</button>
+        </div>
+        <div id="witnessList"></div>
+        <h3>Add / update witness (admin)</h3>
+        <div class="row">
+          <div class="field"><label for="wId">witness_id</label><input id="wId" placeholder="witness-1" /></div>
+          <div class="field"><label for="wPubkey">pubkey (<code>ed25519:…</code>)</label><input id="wPubkey" placeholder="ed25519:..." /></div>
+        </div>
+        <div class="row">
+          <div class="field"><label for="wEndpoint">endpoint_url (optional)</label><input id="wEndpoint" placeholder="https://witness.example.com" /></div>
+          <div class="field"><label for="wAdminToken">X-Notary-Admin-Token</label><input id="wAdminToken" type="password" placeholder="admin token" autocomplete="off" /></div>
+        </div>
+        <div class="actions">
+          <button class="primary" id="btnSaveWitness">Save witness</button>
+        </div>
+        <pre id="witnessOut" aria-live="polite"></pre>
       </div>
     </section>
   </main>
@@ -1336,10 +1373,119 @@
       if ((receipt.timestamp_anchors || []).length || (receipt.checkpoint.timestamp_anchors || []).length) {
         lines.push('i external timestamp anchors are attached (check them with the timestamp authority\'s tools)');
       }
+
+      // 8. optional trusted witness quorum check
+      const wRaw = parseJsonField('vWitnesses', 'Trusted witnesses', true);
+      const trustedWitnesses = wRaw ? (Array.isArray(wRaw) ? wRaw : (wRaw.witnesses || [])) : [];
+      if (!Array.isArray(trustedWitnesses)) throw new Error('Trusted witnesses must be a JSON array or { "witnesses": [...] }');
+      const minW = Math.max(0, parseInt($('vMinWitnesses').value || '0', 10) || 0);
+      if (trustedWitnesses.length || minW > 0) {
+        const cpPayloadJcs = jcs({
+          version: receipt.checkpoint.version ?? 1,
+          notary_id: receipt.checkpoint.notary_id,
+          notary_key_id: receipt.checkpoint.notary_key_id,
+          tree_size: receipt.checkpoint.tree_size,
+          root_hash: receipt.checkpoint.root_hash,
+          timestamp: receipt.checkpoint.timestamp,
+        });
+        const normWts = (s) => {
+          const m = String(s || '').match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|\+00:00)$/);
+          if (!m) return new Date(s).toISOString().replace(/\.000Z$/, 'Z');
+          const frac = (m[2] || '').slice(0, 6).replace(/0+$/, '');
+          return frac ? `${m[1]}.${frac}Z` : `${m[1]}Z`;
+        };
+        const verifiedW = [];
+        for (const cosig of (receipt.checkpoint.witness_cosignatures || [])) {
+          const tw = trustedWitnesses.find(w => (w.active ?? true) && w.witness_id === cosig.witness_id);
+          if (!tw) continue;
+          if (tw.pubkey !== cosig.witness_key_id) throw new Error(`witness key mismatch for ${cosig.witness_id}`);
+          const tsNorm = normWts(cosig.timestamp);
+          const ok = (await verifySig(tw.pubkey, cosig.signature, enc.encode(`NOTARY-v1/witness\0${cpPayloadJcs}\0${tsNorm}`)))
+            || (await verifySig(tw.pubkey, cosig.signature, enc.encode(`NOTARY-v1/federation\0${cpPayloadJcs}`)))
+            || (await verifySig(tw.pubkey, cosig.signature, enc.encode(`NOTARY-v1/witness\0${cpPayloadJcs}`)));
+          if (!ok) throw new Error(`invalid witness cosignature from ${cosig.witness_id}`);
+          if (!verifiedW.includes(cosig.witness_id)) verifiedW.push(cosig.witness_id);
+        }
+        if (verifiedW.length < minW) throw new Error(`witness quorum not met: verified ${verifiedW.length}, required ${minW}`);
+        lines.push(`✓ ${verifiedW.length} trusted witness cosignature(s) verified (${verifiedW.join(', ') || 'none'})`);
+      }
+
       setOut('verifyOut', 'VALID\n' + lines.join('\n'), 'ok');
     }));
 
-    // ---------- public log ----------
+    $('btnFetchWitnesses').addEventListener('click', run('verifyOut', async () => {
+      const data = await fetch('/v1/log/witnesses').then(r => { if (!r.ok) throw new Error(`witnesses: HTTP ${r.status}`); return r.json(); });
+      $('vWitnesses').value = JSON.stringify(data, null, 2);
+      if (($('vMinWitnesses').value || '0') === '0' && (data.witnesses || []).some(w => w.active)) {
+        $('vMinWitnesses').value = '1';
+      }
+    }));
+
+    // ---------- public log & witnesses ----------
+    async function refreshWitnesses() {
+      const data = await fetch('/v1/log/witnesses').then(r => { if (!r.ok) throw new Error(`witnesses: HTTP ${r.status}`); return r.json(); });
+      const list = data.witnesses || [];
+      if (!list.length) {
+        $('witnessList').replaceChildren(el('p', { class: 'hint' }, 'No witnesses registered yet.'));
+        return;
+      }
+      const t = el('table', {}, el('tr', {},
+        el('th', {}, 'witness_id'), el('th', {}, 'pubkey'), el('th', {}, 'endpoint'), el('th', {}, 'status'), el('th', {}, 'actions')));
+      for (const w of list) {
+        const editBtn = el('button', { class: 'secondary', type: 'button' }, 'Edit');
+        editBtn.addEventListener('click', () => {
+          $('wId').value = w.witness_id || '';
+          $('wPubkey').value = w.pubkey || '';
+          $('wEndpoint').value = w.endpoint_url || '';
+          $('wId').focus();
+        });
+        const revBtn = el('button', { class: 'secondary', type: 'button' }, 'Revoke');
+        revBtn.disabled = !w.active;
+        revBtn.addEventListener('click', run('witnessOut', async () => {
+          const tok = $('wAdminToken').value.trim();
+          if (!tok) throw new Error('Enter X-Notary-Admin-Token first');
+          const res = await fetch(`/v1/log/witnesses/${encodeURIComponent(w.witness_id)}`, {
+            method: 'DELETE',
+            headers: { 'x-notary-admin-token': tok },
+          });
+          const body = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error((body.error && body.error.message) || `HTTP ${res.status}`);
+          setOut('witnessOut', `Witness '${w.witness_id}' revoked.`, 'ok');
+          await refreshWitnesses();
+        }));
+        const acts = el('div', { class: 'actions', style: 'margin:0' }, editBtn, revBtn);
+        t.append(el('tr', {},
+          el('td', { class: 'mono' }, w.witness_id),
+          el('td', { class: 'mono' }, shortId(w.pubkey)),
+          el('td', {}, w.endpoint_url || '—'),
+          el('td', {}, el('span', { class: `badge ${w.active ? 'ok' : 'err'}` }, w.active ? 'active' : 'revoked')),
+          el('td', {}, acts)));
+      }
+      $('witnessList').replaceChildren(t);
+    }
+
+    $('btnRefreshWitnesses').addEventListener('click', run('witnessOut', async () => {
+      setOut('witnessOut', '');
+      await refreshWitnesses();
+    }));
+
+    $('btnSaveWitness').addEventListener('click', run('witnessOut', async () => {
+      const tok = $('wAdminToken').value.trim();
+      if (!tok) throw new Error('X-Notary-Admin-Token is required');
+      const witness_id = $('wId').value.trim();
+      const pubkey = $('wPubkey').value.trim();
+      const ep = $('wEndpoint').value.trim();
+      if (!witness_id || !pubkey) throw new Error('witness_id and pubkey are required');
+      const res = await fetch('/v1/log/witnesses', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-notary-admin-token': tok },
+        body: JSON.stringify({ witness_id, pubkey, endpoint_url: ep || null }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((body.error && body.error.message) || `HTTP ${res.status}`);
+      setOut('witnessOut', `Saved witness '${witness_id}' (${body.active ? 'active' : 'inactive'}).`, 'ok');
+      await refreshWitnesses();
+    }));
     function loadRememberedCp() { try { return JSON.parse(localStorage.getItem(LS_CP) || 'null'); } catch (_) { return null; } }
     $('btnForgetCp').addEventListener('click', () => { localStorage.removeItem(LS_CP); $('logStatus').replaceChildren(el('p', { class: 'hint' }, 'Remembered checkpoint cleared.')); });
     $('btnLog').addEventListener('click', run('logOut', async () => {
@@ -1384,6 +1530,7 @@
           el('td', { class: 'mono' }, shortId(e.commitment_id || e.mandate_id || e.key_id || '')), el('td', {}, e.timestamp || '')));
       }
       $('logEntries').replaceChildren(t);
+      await refreshWitnesses().catch(() => {});
     }));
 
     // ---------- init ----------

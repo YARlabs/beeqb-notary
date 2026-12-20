@@ -1,4 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -131,6 +132,19 @@ fn decode_sig(sig_str: &str) -> Result<Signature, CoreError> {
         .try_into()
         .map_err(|_| CoreError::InvalidSignature("expected 64-byte Ed25519 signature".into()))?;
     Ok(Signature::from_bytes(&arr))
+}
+
+pub fn sign_raw_bytes(key: &SigningKeyPair, msg: &[u8]) -> [u8; 64] {
+    key.signing_key.sign(msg).to_bytes()
+}
+
+pub fn verify_raw_bytes(key_id: &str, msg: &[u8], sig: &[u8; 64]) -> Result<(), CoreError> {
+    let pub_bytes = ed25519_pubkey_from_key_id(key_id)?;
+    let vk = VerifyingKey::from_bytes(&pub_bytes)
+        .map_err(|e| CoreError::InvalidKey(format!("invalid Ed25519 pubkey: {e}")))?;
+    let sig = Signature::from_bytes(sig);
+    vk.verify(msg, &sig)
+        .map_err(|e| CoreError::InvalidSignature(format!("Ed25519 verification failed: {e}")))
 }
 
 fn sign_raw(key: &SigningKeyPair, msg: &[u8]) -> String {
@@ -365,7 +379,13 @@ pub fn verify_mandate_revocation(
     verify_raw(principal_key_id, &msg, signature)
 }
 
-/// Domain-separated witness checkpoint cosignature:
+/// Format a witness timestamp consistently (truncated to microseconds, RFC 3339 UTC).
+pub fn witness_timestamp_rfc3339(ts: DateTime<Utc>) -> String {
+    ts.trunc_subsecs(6)
+        .to_rfc3339_opts(SecondsFormat::AutoSi, true)
+}
+
+/// Domain-separated witness checkpoint cosignature (legacy, without witness timestamp):
 /// `msg = "NOTARY-v1/witness\0" || checkpoint_payload_jcs`
 pub fn sign_witness_checkpoint(key: &SigningKeyPair, checkpoint_payload_jcs: &str) -> String {
     let mut msg = Vec::with_capacity(18 + checkpoint_payload_jcs.len());
@@ -382,6 +402,37 @@ pub fn verify_witness_checkpoint(
     let mut msg = Vec::with_capacity(18 + checkpoint_payload_jcs.len());
     msg.extend_from_slice(b"NOTARY-v1/witness\0");
     msg.extend_from_slice(checkpoint_payload_jcs.as_bytes());
+    verify_raw(witness_key_id, &msg, signature)
+}
+
+/// Domain-separated timestamp-bound witness checkpoint cosignature:
+/// `msg = "NOTARY-v1/witness\0" || checkpoint_payload_jcs || "\0" || witness_timestamp_rfc3339`
+pub fn sign_witness_checkpoint_at(
+    key: &SigningKeyPair,
+    checkpoint_payload_jcs: &str,
+    witness_timestamp: DateTime<Utc>,
+) -> String {
+    let ts_str = witness_timestamp_rfc3339(witness_timestamp);
+    let mut msg = Vec::with_capacity(19 + checkpoint_payload_jcs.len() + ts_str.len());
+    msg.extend_from_slice(b"NOTARY-v1/witness\0");
+    msg.extend_from_slice(checkpoint_payload_jcs.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(ts_str.as_bytes());
+    sign_raw(key, &msg)
+}
+
+pub fn verify_witness_checkpoint_at(
+    witness_key_id: &str,
+    checkpoint_payload_jcs: &str,
+    witness_timestamp: DateTime<Utc>,
+    signature: &str,
+) -> Result<(), CoreError> {
+    let ts_str = witness_timestamp_rfc3339(witness_timestamp);
+    let mut msg = Vec::with_capacity(19 + checkpoint_payload_jcs.len() + ts_str.len());
+    msg.extend_from_slice(b"NOTARY-v1/witness\0");
+    msg.extend_from_slice(checkpoint_payload_jcs.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(ts_str.as_bytes());
     verify_raw(witness_key_id, &msg, signature)
 }
 

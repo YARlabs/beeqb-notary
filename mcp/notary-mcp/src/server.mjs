@@ -114,6 +114,14 @@ export const TOOL_DEFINITIONS = [
         },
         mandates: { type: "array" },
         disclosure: { type: "object" },
+        witnesses: {
+          type: "array",
+          description: "Optional trusted witness allowlist entries ({ witness_id, pubkey, active? })",
+        },
+        min_witnesses: {
+          type: "integer",
+          description: "Minimum number of valid trusted witness cosignatures required",
+        },
         terms_proof: {
           type: "object",
           description: "{ terms, salt } to check against terms_hash",
@@ -224,7 +232,7 @@ export class NotaryMcpServer {
             result: {
               protocolVersion: "2024-11-05",
               capabilities: { tools: {} },
-              serverInfo: { name: "notary-mcp", version: "0.1.0" },
+              serverInfo: { name: "notary-mcp", version: "0.2.0" },
             },
           };
         case "notifications/initialized":
@@ -488,11 +496,21 @@ export class NotaryMcpServer {
       keySource = "server";
     }
 
+    const witnesses = Array.isArray(args.witnesses) ? args.witnesses : [];
+    const minWitnesses =
+      typeof args.min_witnesses === "number"
+        ? args.min_witnesses
+        : witnesses.length > 0
+          ? 1
+          : 0;
+
     const report = verifyReceipt({
       receipt: args.receipt,
       commitment: args.commitment,
       publicKeys,
       termsProof: args.terms_proof,
+      witnesses,
+      minWitnesses,
     });
     return {
       ...report,

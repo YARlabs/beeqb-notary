@@ -492,3 +492,249 @@ fn salted_evidence_root_hides_guessable_terms() {
     let proof = salted.disclosure_proof(0).unwrap();
     verify_disclosure_proof(&proof, &salted_root).unwrap();
 }
+
+#[test]
+fn witness_timestamp_binding_quorum_and_c2sp() {
+    use chrono::SubsecRound;
+    use notary_core::c2sp::{
+        C2SP_KEY_TYPE_ED25519, c2sp_verifier_key, format_c2sp_checkpoint_body,
+        format_c2sp_signed_note, sign_c2sp_cosignature_v1, sign_c2sp_note_line,
+        verify_c2sp_cosignature_v1, verify_c2sp_note_line,
+    };
+    use notary_core::keys::{sign_witness_checkpoint_at, verify_witness_checkpoint_at};
+    use notary_core::types::{TrustedWitness, WitnessCosignature};
+    use notary_core::{WitnessPolicy, verify_with_witnesses};
+
+    let notary = SigningKeyPair::generate();
+    let alice = SigningKeyPair::generate();
+    let w1 = SigningKeyPair::generate();
+    let w2 = SigningKeyPair::generate();
+    let now = Utc::now().trunc_subsecs(6);
+
+    let terms_hash = compute_terms_hash(&[7u8; 16], &json!({"witness_test": true})).unwrap();
+    let commitment = CommitmentPayload {
+        version: PROTOCOL_VERSION,
+        kind: CommitmentKind::Unilateral,
+        terms_hash: terms_hash.clone(),
+        evidence_root: None,
+        storage_mode: StorageMode::Public,
+        parties: vec![Party {
+            key_id: alice.key_id(),
+            role: "issuer".into(),
+            must_sign: true,
+        }],
+        quorum: None,
+        prev: None,
+        valid_until: None,
+        meta: None,
+    };
+    let cid = commitment.commitment_id().unwrap();
+    let phash = commitment.parties_hash().unwrap();
+    let leaf_payload = LogEntryPayload::CommitmentActivated {
+        version: PROTOCOL_VERSION,
+        commitment_id: cid.clone(),
+        timestamp: now,
+    };
+    let leaf_jcs = canonicalize_struct(&leaf_payload).unwrap();
+    let mut tree = MerkleTree::new();
+    let idx = tree.push_leaf(leaf_jcs.as_bytes());
+    let cp_payload = CheckpointPayload {
+        version: PROTOCOL_VERSION,
+        notary_id: "notary.witness.test".into(),
+        notary_key_id: notary.key_id(),
+        tree_size: 1,
+        root_hash: format!("sha256:{}", hex::encode(tree.root())),
+        timestamp: now,
+    };
+    let cp_jcs = canonicalize_struct(&cp_payload).unwrap();
+
+    // 1. Timestamp-bound witness signature
+    let w1_ts = now;
+    let w1_sig = sign_witness_checkpoint_at(&w1, &cp_jcs, w1_ts);
+    verify_witness_checkpoint_at(&w1.key_id(), &cp_jcs, w1_ts, &w1_sig).unwrap();
+    assert!(
+        verify_witness_checkpoint_at(&w1.key_id(), &cp_jcs, w1_ts + Duration::seconds(5), &w1_sig)
+            .is_err(),
+        "tampered witness timestamp must fail verification"
+    );
+
+    // 2. C2SP checkpoint, signed note, and cosignature/v1
+    let c2sp_body = format_c2sp_checkpoint_body(
+        &cp_payload.notary_id,
+        cp_payload.tree_size,
+        &cp_payload.root_hash,
+    )
+    .unwrap();
+    let vkey = c2sp_verifier_key(
+        &cp_payload.notary_id,
+        &notary.key_id(),
+        C2SP_KEY_TYPE_ED25519,
+    )
+    .unwrap();
+    assert!(vkey.starts_with("notary.witness.test+"));
+    let log_sig_line = sign_c2sp_note_line(&notary, &cp_payload.notary_id, &c2sp_body);
+    verify_c2sp_note_line(
+        &cp_payload.notary_id,
+        &notary.key_id(),
+        &c2sp_body,
+        &log_sig_line,
+    )
+    .unwrap();
+    assert!(
+        verify_c2sp_note_line(
+            &cp_payload.notary_id,
+            &notary.key_id(),
+            "tampered\n",
+            &log_sig_line
+        )
+        .is_err()
+    );
+
+    let unix_secs = w1_ts.timestamp() as u64;
+    let w1_c2sp = sign_c2sp_cosignature_v1(&w1, "w1", &c2sp_body, unix_secs);
+    let parsed_ts = verify_c2sp_cosignature_v1("w1", &w1.key_id(), &c2sp_body, &w1_c2sp).unwrap();
+    assert_eq!(parsed_ts, unix_secs);
+    assert!(verify_c2sp_cosignature_v1("w1", &w1.key_id(), "wrong\n", &w1_c2sp).is_err());
+    assert!(verify_c2sp_cosignature_v1("w2", &w1.key_id(), &c2sp_body, &w1_c2sp).is_err());
+    let note = format_c2sp_signed_note(&c2sp_body, &[log_sig_line, w1_c2sp.clone()]);
+    assert!(note.contains("\n\n\u{2014} notary.witness.test "));
+    assert!(note.contains("\n\u{2014} w1 "));
+
+    // 3. Quorum verification in verify_with_witnesses
+    let w2_sig = sign_witness_checkpoint_at(&w2, &cp_jcs, now);
+    let receipt = Receipt {
+        version: PROTOCOL_VERSION,
+        notary_id: "notary.witness.test".into(),
+        notary_key_id: notary.key_id(),
+        commitment_id: cid.clone(),
+        event: "activated".into(),
+        leaf_index: idx,
+        leaf_hash: format!("sha256:{}", hex::encode(hash_leaf(leaf_jcs.as_bytes()))),
+        leaf_payload,
+        inclusion_proof: vec![],
+        checkpoint: Checkpoint {
+            signature: sign_checkpoint(&notary, &cp_jcs),
+            payload: cp_payload,
+            witness_cosignatures: vec![
+                WitnessCosignature {
+                    witness_id: "w1".into(),
+                    witness_key_id: w1.key_id(),
+                    timestamp: w1_ts,
+                    signature: w1_sig.clone(),
+                    c2sp_signature: Some(w1_c2sp),
+                },
+                WitnessCosignature {
+                    witness_id: "w2".into(),
+                    witness_key_id: w2.key_id(),
+                    timestamp: now,
+                    signature: w2_sig,
+                    c2sp_signature: None,
+                },
+            ],
+            timestamp_anchors: vec![],
+        },
+        signatures: vec![PartySignatureRecord {
+            party_key_id: alice.key_id(),
+            signed_by: SignedBy::Human,
+            mandate_id: None,
+            principal: None,
+            signature: sign_commitment(&alice, &cid, &terms_hash, &phash),
+            attested_by: None,
+            identity_level: IdentityLevel::L0,
+            signed_at: now,
+        }],
+        witness_cosignatures: vec![],
+        timestamp_anchors: vec![],
+    };
+    let notary_keys = vec![NotaryPublicKeyInfo {
+        notary_key_id: notary.key_id(),
+        pubkey: notary.key_id(),
+        active: true,
+        valid_from: now,
+        rotated_at: None,
+    }];
+    let trusted = vec![
+        TrustedWitness {
+            witness_id: "w1".into(),
+            pubkey: w1.key_id(),
+            endpoint_url: None,
+            active: true,
+        },
+        TrustedWitness {
+            witness_id: "w2".into(),
+            pubkey: w2.key_id(),
+            endpoint_url: None,
+            active: true,
+        },
+    ];
+
+    let report = verify_with_witnesses(
+        &receipt,
+        &commitment,
+        &notary_keys,
+        &[],
+        None,
+        Some(&WitnessPolicy {
+            trusted_witnesses: &trusted,
+            min_witnesses: 2,
+        }),
+    )
+    .unwrap();
+    assert_eq!(report.verified_witnesses, vec!["w1", "w2"]);
+
+    // Quorum failure when min_witnesses = 3
+    assert!(
+        verify_with_witnesses(
+            &receipt,
+            &commitment,
+            &notary_keys,
+            &[],
+            None,
+            Some(&WitnessPolicy {
+                trusted_witnesses: &trusted,
+                min_witnesses: 3,
+            }),
+        )
+        .is_err()
+    );
+
+    // Mismatched witness pubkey rejected
+    let wrong_trusted = vec![TrustedWitness {
+        witness_id: "w1".into(),
+        pubkey: w2.key_id(),
+        endpoint_url: None,
+        active: true,
+    }];
+    assert!(
+        verify_with_witnesses(
+            &receipt,
+            &commitment,
+            &notary_keys,
+            &[],
+            None,
+            Some(&WitnessPolicy {
+                trusted_witnesses: &wrong_trusted,
+                min_witnesses: 1,
+            }),
+        )
+        .is_err()
+    );
+
+    // Tampered witness signature rejected
+    let mut bad_receipt = receipt.clone();
+    bad_receipt.checkpoint.witness_cosignatures[0].timestamp += Duration::seconds(1);
+    assert!(
+        verify_with_witnesses(
+            &bad_receipt,
+            &commitment,
+            &notary_keys,
+            &[],
+            None,
+            Some(&WitnessPolicy {
+                trusted_witnesses: &trusted,
+                min_witnesses: 1,
+            }),
+        )
+        .is_err()
+    );
+}

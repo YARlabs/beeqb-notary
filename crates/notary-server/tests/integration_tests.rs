@@ -1,12 +1,13 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{Duration, Utc};
+use chrono::{Duration, SubsecRound, Utc};
 use notary_core::envelope::{Recipient, open_evidence, seal_evidence};
 use notary_core::jcs::{canonicalize_struct, compute_terms_hash};
 use notary_core::keys::{
     EncryptionKeyPair, SigningKeyPair, sign_checkpoint, sign_commitment, sign_event,
     sign_http_request, sign_identity_attestation, sign_key_revocation, sign_key_rotation,
-    sign_mandate, sign_mandate_revocation, sign_witness_checkpoint, verify_http_request_signature,
+    sign_mandate, sign_mandate_revocation, sign_witness_checkpoint_at,
+    verify_http_request_signature,
 };
 use notary_core::merkle::{EvidenceBundle, MerkleTree, verify_consistency_proof};
 use notary_core::types::{
@@ -81,6 +82,7 @@ impl TestEnv {
             tsa_url: None,
             rate_limit_per_min: 1000,
             webhook_allow_private: true,
+            federation_sync_interval_sec: 0,
         };
         let state = init_state(config).await.expect("init_state");
         let app = build_app(state.clone());
@@ -1521,7 +1523,7 @@ async fn webhooks_tsa_witness_and_rate_limit() {
         .unwrap();
     assert!(anchored);
 
-    // Witness cosignature
+    // Witness cosignature (allowlisted + timestamp-bound)
     let (_, cp_val) = env.unsigned_get("/v1/log/checkpoint").await;
     let cp_payload = CheckpointPayload {
         version: 1,
@@ -1532,7 +1534,45 @@ async fn webhooks_tsa_witness_and_rate_limit() {
         timestamp: cp_val["timestamp"].as_str().unwrap().parse().unwrap(),
     };
     let cp_jcs = canonicalize_struct(&cp_payload).unwrap();
-    let w_sig = sign_witness_checkpoint(&witness, &cp_jcs);
+    let w_ts = Utc::now().trunc_subsecs(6);
+    let w_sig = sign_witness_checkpoint_at(&witness, &cp_jcs, w_ts);
+
+    // Unregistered witness must be rejected (403)
+    let req_unreg = Request::builder()
+        .method("POST")
+        .uri("/v1/log/witness")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "tree_size": cp_payload.tree_size,
+                "witness_id": "witness-1",
+                "witness_key_id": witness.key_id(),
+                "timestamp": w_ts,
+                "signature": w_sig,
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let resp_unreg = env.app.clone().oneshot(req_unreg).await.unwrap();
+    assert_eq!(resp_unreg.status(), StatusCode::FORBIDDEN);
+
+    // Register witness via admin endpoint
+    let req_reg = Request::builder()
+        .method("POST")
+        .uri("/v1/log/witnesses")
+        .header("content-type", "application/json")
+        .header("x-notary-admin-token", TEST_ADMIN_TOKEN)
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "witness_id": "witness-1",
+                "pubkey": witness.key_id(),
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let resp_reg = env.app.clone().oneshot(req_reg).await.unwrap();
+    assert_eq!(resp_reg.status(), StatusCode::CREATED);
+
     let req_w = Request::builder()
         .method("POST")
         .uri("/v1/log/witness")
@@ -1542,7 +1582,7 @@ async fn webhooks_tsa_witness_and_rate_limit() {
                 "tree_size": cp_payload.tree_size,
                 "witness_id": "witness-1",
                 "witness_key_id": witness.key_id(),
-                "timestamp": Utc::now(),
+                "timestamp": w_ts,
                 "signature": w_sig,
             }))
             .unwrap(),
@@ -1826,6 +1866,7 @@ async fn production_health_metrics_admin_and_ttl_cleanup() {
         tsa_url: None,
         rate_limit_per_min: 1000,
         webhook_allow_private: false,
+        federation_sync_interval_sec: 0,
     };
     let state = init_state(config).await.unwrap();
     let app = build_app(state.clone());
@@ -2574,6 +2615,7 @@ async fn federation_live_tcp_bidirectional_consistency_and_split_view() {
         tsa_url: None,
         rate_limit_per_min: 1000,
         webhook_allow_private: false,
+        federation_sync_interval_sec: 0,
     })
     .await
     .unwrap();
@@ -2596,6 +2638,7 @@ async fn federation_live_tcp_bidirectional_consistency_and_split_view() {
         tsa_url: None,
         rate_limit_per_min: 1000,
         webhook_allow_private: false,
+        federation_sync_interval_sec: 0,
     })
     .await
     .unwrap();
@@ -3427,4 +3470,667 @@ fn webhook_urls_must_be_public_https() {
         assert_eq!(err.code, "invalid_webhook_url", "{bad}");
     }
     assert!(check_webhook_url("http://127.0.0.1:9000/hook", true).is_ok());
+}
+
+#[tokio::test]
+async fn witness_allowlist_c2sp_federation_hardening_and_e2e_flow() {
+    use notary_core::c2sp::{
+        format_c2sp_checkpoint_body, sign_c2sp_cosignature_v1, verify_c2sp_cosignature_v1,
+        verify_c2sp_note_line,
+    };
+    use notary_core::types::TrustedWitness;
+    use notary_core::{WitnessPolicy, verify_with_witnesses};
+    use notary_server::witness_worker::sync_peers_once;
+
+    let env_a = TestEnv::new_with_id("notary-a.witness.test").await;
+    let env_b = TestEnv::new_with_id("notary-b.witness.test").await;
+    let alice = SigningKeyPair::generate();
+    let witness = SigningKeyPair::generate();
+    let rogue = SigningKeyPair::generate();
+
+    register_key(&env_a, &alice, None).await;
+
+    // 1. Create commitment and confirm DB-loaded checkpoint & receipt both verify offline (microsecond fix)
+    let terms_hash = compute_terms_hash(&[11u8; 16], &json!({"item": "witness-e2e"})).unwrap();
+    let commitment = CommitmentPayload {
+        version: PROTOCOL_VERSION,
+        kind: CommitmentKind::Unilateral,
+        terms_hash: terms_hash.clone(),
+        evidence_root: None,
+        storage_mode: StorageMode::Public,
+        parties: vec![Party {
+            key_id: alice.key_id(),
+            role: "issuer".into(),
+            must_sign: true,
+        }],
+        quorum: None,
+        prev: None,
+        valid_until: None,
+        meta: None,
+    };
+    let cid = commitment.commitment_id().unwrap();
+    let phash = commitment.parties_hash().unwrap();
+    let (st, _) = env_a
+        .signed_request(
+            &alice,
+            "POST",
+            "/v1/commitments",
+            serde_json::to_vec(&json!({
+                "commitment": commitment,
+                "signature": sign_commitment(&alice, &cid, &terms_hash, &phash),
+                "signed_by": "human"
+            }))
+            .unwrap(),
+            &[],
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (_, wk_a_val) = env_a.unsigned_get("/.well-known/notary").await;
+    let wk_a: WellKnownNotary = serde_json::from_value(wk_a_val).unwrap();
+    let (_, rec_val) = env_a
+        .signed_request(
+            &alice,
+            "GET",
+            &format!("/v1/commitments/{cid}/receipt"),
+            vec![],
+            &[],
+        )
+        .await;
+    let rec_from_db: Receipt = serde_json::from_value(rec_val).unwrap();
+    verify(&rec_from_db, &commitment, &wk_a.public_keys, &[], None).unwrap();
+
+    // 2. Witness allowlist negative checks
+    let (_, cp_val) = env_a.unsigned_get("/v1/log/checkpoint").await;
+    let cp: notary_core::types::Checkpoint = serde_json::from_value(cp_val).unwrap();
+    let cp_jcs = canonicalize_struct(&cp.payload).unwrap();
+    let w_ts = Utc::now().trunc_subsecs(6);
+    let w_sig = sign_witness_checkpoint_at(&witness, &cp_jcs, w_ts);
+
+    // 2a. Register without admin token -> 401
+    let r = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/log/witnesses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(
+                        &json!({ "witness_id": "ext-w1", "pubkey": witness.key_id() }),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // 2b. Unregistered witness -> 403 witness_not_authorized
+    let r = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/log/witness")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "tree_size": cp.payload.tree_size,
+                        "witness_id": "ext-w1",
+                        "witness_key_id": witness.key_id(),
+                        "timestamp": w_ts,
+                        "signature": w_sig,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // 2c. Register ext-w1
+    let r = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/log/witnesses")
+                .header("content-type", "application/json")
+                .header("x-notary-admin-token", TEST_ADMIN_TOKEN)
+                .body(Body::from(
+                    serde_json::to_vec(
+                        &json!({ "witness_id": "ext-w1", "pubkey": witness.key_id() }),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    // 2d. Wrong key for registered witness -> 403 witness_key_mismatch
+    let r = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/log/witness")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "tree_size": cp.payload.tree_size,
+                        "witness_id": "ext-w1",
+                        "witness_key_id": rogue.key_id(),
+                        "timestamp": w_ts,
+                        "signature": sign_witness_checkpoint_at(&rogue, &cp_jcs, w_ts),
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // 2e. Tampered witness timestamp -> 401
+    let r = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/log/witness")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "tree_size": cp.payload.tree_size,
+                        "witness_id": "ext-w1",
+                        "witness_key_id": witness.key_id(),
+                        "timestamp": w_ts + Duration::seconds(2),
+                        "signature": w_sig,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // 2f. Stale witness timestamp -> 401
+    let stale_ts = w_ts - Duration::seconds(600);
+    let r = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/log/witness")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "tree_size": cp.payload.tree_size,
+                        "witness_id": "ext-w1",
+                        "witness_key_id": witness.key_id(),
+                        "timestamp": stale_ts,
+                        "signature": sign_witness_checkpoint_at(&witness, &cp_jcs, stale_ts),
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // 2g. Valid timestamp-bound + C2SP cosignature/v1 -> 200 and appears in GET /v1/log/checkpoint.txt
+    let c2sp_body = format_c2sp_checkpoint_body(
+        &cp.payload.notary_id,
+        cp.payload.tree_size,
+        &cp.payload.root_hash,
+    )
+    .unwrap();
+    let c2sp_sig =
+        sign_c2sp_cosignature_v1(&witness, "ext-w1", &c2sp_body, w_ts.timestamp() as u64);
+    let r = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/log/witness")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "tree_size": cp.payload.tree_size,
+                        "witness_id": "ext-w1",
+                        "witness_key_id": witness.key_id(),
+                        "timestamp": w_ts,
+                        "signature": w_sig,
+                        "c2sp_signature": c2sp_sig,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // Fetch C2SP checkpoint.txt and verify both log note signature and witness cosignature
+    let note_resp = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/log/checkpoint.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(note_resp.status(), StatusCode::OK);
+    let note_bytes = axum::body::to_bytes(note_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let note_text = String::from_utf8(note_bytes.to_vec()).unwrap();
+    let (body_part, sigs_part) = note_text.split_once("\n\n").unwrap();
+    let full_body = format!("{body_part}\n");
+    let sig_lines: Vec<&str> = sigs_part.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(sig_lines.len(), 2, "note: {note_text}");
+    verify_c2sp_note_line(
+        &wk_a.notary_id,
+        &wk_a.notary_key_id,
+        &full_body,
+        sig_lines[0],
+    )
+    .unwrap();
+    verify_c2sp_cosignature_v1("ext-w1", &witness.key_id(), &full_body, sig_lines[1]).unwrap();
+
+    // 2h. Revoking witness blocks future submissions
+    let r = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/v1/log/witnesses/ext-w1")
+                .header("x-notary-admin-token", TEST_ADMIN_TOKEN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/log/witness")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "tree_size": cp.payload.tree_size,
+                        "witness_id": "ext-w1",
+                        "witness_key_id": witness.key_id(),
+                        "timestamp": w_ts,
+                        "signature": w_sig,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // 2i. Editing / re-activating an existing witness via POST /v1/log/witnesses (upsert)
+    let witness_v2 = SigningKeyPair::generate();
+    let r = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/log/witnesses")
+                .header("content-type", "application/json")
+                .header("x-notary-admin-token", TEST_ADMIN_TOKEN)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "witness_id": "ext-w1",
+                        "pubkey": witness_v2.key_id(),
+                        "endpoint_url": "https://witness2.example.com",
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    let (_, list_val) = env_a.unsigned_get("/v1/log/witnesses").await;
+    let w_entry = list_val["witnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["witness_id"] == "ext-w1")
+        .unwrap();
+    assert_eq!(w_entry["pubkey"], witness_v2.key_id());
+    assert_eq!(w_entry["endpoint_url"], "https://witness2.example.com");
+    assert_eq!(w_entry["active"], true);
+
+    // Old key must now be rejected, new key succeeds
+    let r_old = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/log/witness")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "tree_size": cp.payload.tree_size,
+                        "witness_id": "ext-w1",
+                        "witness_key_id": witness.key_id(),
+                        "timestamp": w_ts,
+                        "signature": w_sig,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_old.status(), StatusCode::FORBIDDEN);
+
+    let r_new = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/log/witness")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "tree_size": cp.payload.tree_size,
+                        "witness_id": "ext-w1",
+                        "witness_key_id": witness_v2.key_id(),
+                        "timestamp": w_ts,
+                        "signature": sign_witness_checkpoint_at(&witness_v2, &cp_jcs, w_ts),
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_new.status(), StatusCode::OK);
+
+    // 3. Hardened federation/cosign anti-equivocation checks + active sync_peers_once
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let app_a = env_a.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener_a, app_a).await;
+    });
+    let url_a = format!("http://{addr_a}");
+
+    let (_, wk_b_val) = env_b.unsigned_get("/.well-known/notary").await;
+    let wk_b: WellKnownNotary = serde_json::from_value(wk_b_val).unwrap();
+
+    // Register Notary A on Notary B as peer (with endpoint_url)
+    let r = env_b
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/federation/peers")
+                .header("content-type", "application/json")
+                .header("x-notary-admin-token", TEST_ADMIN_TOKEN)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "well_known": wk_a, "endpoint_url": url_a }))
+                        .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    // Register Notary B on Notary A as authorized witness so sync_peers_once pushes cosig back
+    let r = env_a
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/log/witnesses")
+                .header("content-type", "application/json")
+                .header("x-notary-admin-token", TEST_ADMIN_TOKEN)
+                .body(Body::from(
+                    serde_json::to_vec(
+                        &json!({ "witness_id": wk_b.notary_id, "pubkey": wk_b.notary_key_id }),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    // First sync anchors checkpoint #1 on B and pushes cosig back to A
+    let synced = sync_peers_once(
+        &env_b.state.pool,
+        &env_b.state.sequencer,
+        &env_b.state.signer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(synced, 1);
+
+    // Add second commitment on A -> checkpoint advances
+    let terms_hash2 = compute_terms_hash(&[12u8; 16], &json!({"item": "witness-e2e-2"})).unwrap();
+    let commitment2 = CommitmentPayload {
+        version: PROTOCOL_VERSION,
+        kind: CommitmentKind::Unilateral,
+        terms_hash: terms_hash2.clone(),
+        evidence_root: None,
+        storage_mode: StorageMode::Public,
+        parties: vec![Party {
+            key_id: alice.key_id(),
+            role: "issuer".into(),
+            must_sign: true,
+        }],
+        quorum: None,
+        prev: None,
+        valid_until: None,
+        meta: None,
+    };
+    let cid2 = commitment2.commitment_id().unwrap();
+    let phash2 = commitment2.parties_hash().unwrap();
+    let (st2, _) = env_a
+        .signed_request(
+            &alice,
+            "POST",
+            "/v1/commitments",
+            serde_json::to_vec(&json!({
+                "commitment": commitment2,
+                "signature": sign_commitment(&alice, &cid2, &terms_hash2, &phash2),
+                "signed_by": "human"
+            }))
+            .unwrap(),
+            &[],
+        )
+        .await;
+    assert_eq!(st2, StatusCode::CREATED);
+    let (_, cp2_val) = env_a.unsigned_get("/v1/log/checkpoint").await;
+    let cp2: notary_core::types::Checkpoint = serde_json::from_value(cp2_val).unwrap();
+
+    // 3a. Advancing tree_size WITHOUT consistency_proof -> 400 consistency_proof_required
+    let r = env_b
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/federation/cosign")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "checkpoint": cp2 })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // 3b. Regressing tree_size < last_size -> 409 split_view_detected
+    let prev_size = cp.payload.tree_size - 1;
+    let prev_root = {
+        let g = env_a.state.sequencer.tree.read().unwrap();
+        format!("sha256:{}", hex::encode(g.root_at(prev_size).unwrap()))
+    };
+    let old_cp = env_a
+        .state
+        .signer
+        .sign_checkpoint(prev_size, prev_root)
+        .await
+        .unwrap();
+    let r = env_b
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/federation/cosign")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "checkpoint": old_cp })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+
+    // 3c. Same tree_size with forged root_hash -> 409 split_view_detected
+    let forged_cp = env_a
+        .state
+        .signer
+        .sign_checkpoint(
+            cp.payload.tree_size,
+            "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into(),
+        )
+        .await
+        .unwrap();
+    let r = env_b
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/federation/cosign")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "checkpoint": forged_cp })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+
+    // 3d. Second sync_peers_once fetches consistency proof, anchors cp2, and pushes B's cosig to A
+    let synced2 = sync_peers_once(
+        &env_b.state.pool,
+        &env_b.state.sequencer,
+        &env_b.state.signer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(synced2, 1);
+
+    // Fetch receipt for cid2 from A -> B's witness cosignature is now attached!
+    let (_, rec2_val) = env_a
+        .signed_request(
+            &alice,
+            "GET",
+            &format!("/v1/commitments/{cid2}/receipt"),
+            vec![],
+            &[],
+        )
+        .await;
+    let rec2: Receipt = serde_json::from_value(rec2_val).unwrap();
+    let trusted_b = vec![TrustedWitness {
+        witness_id: wk_b.notary_id.clone(),
+        pubkey: wk_b.notary_key_id.clone(),
+        endpoint_url: None,
+        active: true,
+    }];
+    let report = verify_with_witnesses(
+        &rec2,
+        &commitment2,
+        &wk_a.public_keys,
+        &[],
+        None,
+        Some(&WitnessPolicy {
+            trusted_witnesses: &trusted_b,
+            min_witnesses: 1,
+        }),
+    )
+    .unwrap();
+    assert_eq!(report.verified_witnesses, vec![wk_b.notary_id.clone()]);
+
+    // 4. Registering another key advances the log with an uncosigned checkpoint;
+    //    fetching cid2's receipt must still prefer the cosigned checkpoint covering cid2
+    //    and populate top-level receipt.witness_cosignatures.
+    let dummy = SigningKeyPair::generate();
+    register_key(&env_a, &dummy, None).await;
+    let (_, rec2_after_val) = env_a
+        .signed_request(
+            &alice,
+            "GET",
+            &format!("/v1/commitments/{cid2}/receipt"),
+            vec![],
+            &[],
+        )
+        .await;
+    let rec2_after: Receipt = serde_json::from_value(rec2_after_val).unwrap();
+    assert_eq!(rec2_after.checkpoint.witness_cosignatures.len(), 1);
+    assert_eq!(rec2_after.witness_cosignatures.len(), 1);
+    assert_eq!(
+        rec2_after.witness_cosignatures[0].witness_id,
+        wk_b.notary_id
+    );
+    let report_after = verify_with_witnesses(
+        &rec2_after,
+        &commitment2,
+        &wk_a.public_keys,
+        &[],
+        None,
+        Some(&WitnessPolicy {
+            trusted_witnesses: &trusted_b,
+            min_witnesses: 1,
+        }),
+    )
+    .unwrap();
+    assert_eq!(report_after.verified_witnesses, vec![wk_b.notary_id]);
+
+    env_a.cleanup().await;
+    env_b.cleanup().await;
 }

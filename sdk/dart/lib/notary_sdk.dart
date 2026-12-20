@@ -304,6 +304,8 @@ class NotaryClient {
   // Merkle Log & Federation
   Future<NotaryResponse> getCheckpoint() => _public('GET', '/v1/log/checkpoint');
 
+  Future<NotaryResponse> getCheckpointC2sp() => _public('GET', '/v1/log/checkpoint.txt');
+
   Future<NotaryResponse> getInclusionProof(int leaf, {int? treeSize}) =>
       _public('GET', '/v1/log/proof/inclusion?leaf=$leaf${treeSize != null ? '&tree_size=$treeSize' : ''}');
 
@@ -315,6 +317,32 @@ class NotaryClient {
 
   Future<NotaryResponse> postWitnessCosignature(Map<String, dynamic> body) =>
       _public('POST', '/v1/log/witness', body: body);
+
+  Future<NotaryResponse> listWitnesses() => _public('GET', '/v1/log/witnesses');
+
+  Future<NotaryResponse> registerWitness(
+    String witnessId,
+    String pubkey, {
+    String? endpointUrl,
+    String? adminToken,
+  }) =>
+      _public(
+        'POST',
+        '/v1/log/witnesses',
+        body: {
+          'witness_id': witnessId,
+          'pubkey': pubkey,
+          'endpoint_url': endpointUrl,
+        },
+        headers: adminToken != null ? {'x-notary-admin-token': adminToken} : null,
+      );
+
+  Future<NotaryResponse> revokeWitness(String witnessId, {String? adminToken}) =>
+      _public(
+        'DELETE',
+        '/v1/log/witnesses/${Uri.encodeComponent(witnessId)}',
+        headers: adminToken != null ? {'x-notary-admin-token': adminToken} : null,
+      );
 
   Future<NotaryResponse> listFederationPeers() => _public('GET', '/v1/federation/peers');
 

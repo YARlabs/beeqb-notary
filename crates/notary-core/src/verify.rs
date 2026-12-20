@@ -4,11 +4,12 @@ use crate::error::CoreError;
 use crate::jcs::{canonicalize_struct, parse_sha256_prefixed};
 use crate::keys::{
     verify_checkpoint_signature, verify_commitment_signature, verify_federation_cosignature,
-    verify_mandate_signature, verify_witness_checkpoint,
+    verify_mandate_signature, verify_witness_checkpoint, verify_witness_checkpoint_at,
 };
 use crate::merkle::{DisclosureProof, hash_leaf, verify_disclosure_proof, verify_inclusion_proof};
 use crate::types::{
-    CommitmentPayload, NotaryPublicKeyInfo, Receipt, SignedBy, SignedMandate, WellKnownNotary,
+    CommitmentPayload, NotaryPublicKeyInfo, Receipt, SignedBy, SignedMandate, TrustedWitness,
+    WellKnownNotary,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +19,14 @@ pub struct VerificationReport {
     pub leaf_index: u64,
     pub verified_parties: Vec<String>,
     pub disclosure_verified: bool,
+    #[serde(default)]
+    pub verified_witnesses: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WitnessPolicy<'a> {
+    pub trusted_witnesses: &'a [TrustedWitness],
+    pub min_witnesses: usize,
 }
 
 /// Offline cryptographic verification of a Notary `Receipt` against a `CommitmentPayload`,
@@ -29,6 +38,25 @@ pub fn verify(
     notary_pubkeys: &[NotaryPublicKeyInfo],
     mandates: &[SignedMandate],
     disclosure: Option<&DisclosureProof>,
+) -> Result<VerificationReport, CoreError> {
+    verify_with_witnesses(
+        receipt,
+        commitment,
+        notary_pubkeys,
+        mandates,
+        disclosure,
+        None,
+    )
+}
+
+/// Offline cryptographic verification with optional trusted witness allowlist and quorum policy.
+pub fn verify_with_witnesses(
+    receipt: &Receipt,
+    commitment: &CommitmentPayload,
+    notary_pubkeys: &[NotaryPublicKeyInfo],
+    mandates: &[SignedMandate],
+    disclosure: Option<&DisclosureProof>,
+    witness_policy: Option<&WitnessPolicy<'_>>,
 ) -> Result<VerificationReport, CoreError> {
     // 1. Recompute commitment_id and verify match
     let computed_commitment_id = commitment.commitment_id()?;
@@ -181,12 +209,59 @@ pub fn verify(
         false
     };
 
+    // 7. Optional witness cosignature verification and quorum enforcement
+    let mut verified_witnesses = Vec::new();
+    if let Some(policy) = witness_policy {
+        for cosig in &receipt.checkpoint.witness_cosignatures {
+            let Some(tw) = policy
+                .trusted_witnesses
+                .iter()
+                .find(|w| w.active && w.witness_id == cosig.witness_id)
+            else {
+                continue;
+            };
+            if tw.pubkey != cosig.witness_key_id {
+                return Err(CoreError::VerificationFailed(format!(
+                    "witness key mismatch for '{}': receipt has '{}', trusted '{}'",
+                    cosig.witness_id, cosig.witness_key_id, tw.pubkey
+                )));
+            }
+            let sig_ok = verify_witness_checkpoint_at(
+                &tw.pubkey,
+                &checkpoint_jcs,
+                cosig.timestamp,
+                &cosig.signature,
+            )
+            .is_ok()
+                || verify_federation_cosignature(&tw.pubkey, &checkpoint_jcs, &cosig.signature)
+                    .is_ok()
+                || verify_witness_checkpoint(&tw.pubkey, &checkpoint_jcs, &cosig.signature).is_ok();
+            if !sig_ok {
+                return Err(CoreError::InvalidSignature(format!(
+                    "invalid witness cosignature from '{}'",
+                    cosig.witness_id
+                )));
+            }
+            if !verified_witnesses.iter().any(|w| w == &cosig.witness_id) {
+                verified_witnesses.push(cosig.witness_id.clone());
+            }
+        }
+        if verified_witnesses.len() < policy.min_witnesses {
+            return Err(CoreError::VerificationFailed(format!(
+                "witness quorum not met: verified {}, required {}",
+                verified_witnesses.len(),
+                policy.min_witnesses
+            )));
+        }
+    }
+
     Ok(VerificationReport {
         commitment_id: computed_commitment_id,
         tree_size: receipt.checkpoint.payload.tree_size,
         leaf_index: receipt.leaf_index,
         verified_parties,
         disclosure_verified,
+        verified_witnesses,
     })
 }
 
@@ -208,7 +283,7 @@ pub fn verify_federated_receipt(
             ))
         })?;
 
-    let report = verify(
+    let mut report = verify(
         receipt,
         commitment,
         &issuer.public_keys,
@@ -232,8 +307,22 @@ pub fn verify_federated_receipt(
             }
             if verify_federation_cosignature(&cosig.witness_key_id, &cp_jcs, &cosig.signature)
                 .is_err()
+                && verify_witness_checkpoint_at(
+                    &cosig.witness_key_id,
+                    &cp_jcs,
+                    cosig.timestamp,
+                    &cosig.signature,
+                )
+                .is_err()
             {
                 verify_witness_checkpoint(&cosig.witness_key_id, &cp_jcs, &cosig.signature)?;
+            }
+            if !report
+                .verified_witnesses
+                .iter()
+                .any(|w| w == &cosig.witness_id)
+            {
+                report.verified_witnesses.push(cosig.witness_id.clone());
             }
         }
     }

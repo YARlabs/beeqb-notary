@@ -608,6 +608,68 @@ impl LogApi<'_> {
         Ok(serde_json::from_value(val)?)
     }
 
+    pub async fn checkpoint_c2sp(&self) -> Result<String, SdkError> {
+        let url = format!("{}/v1/log/checkpoint.txt", self.client.base_url);
+        let resp = self.client.http.get(&url).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(SdkError::Api {
+                status: status.as_u16(),
+                code: "http_error".into(),
+                message: text,
+                details: None,
+            });
+        }
+        Ok(text)
+    }
+
+    pub async fn list_witnesses(&self) -> Result<Value, SdkError> {
+        self.client
+            .public_json(reqwest::Method::GET, "/v1/log/witnesses", None, None)
+            .await
+    }
+
+    pub async fn register_witness(
+        &self,
+        witness_id: &str,
+        pubkey: &str,
+        endpoint_url: Option<&str>,
+        admin_token: Option<&str>,
+    ) -> Result<Value, SdkError> {
+        let body = json!({
+            "witness_id": witness_id,
+            "pubkey": pubkey,
+            "endpoint_url": endpoint_url,
+        });
+        let hdrs = admin_token.map(|t| [("x-notary-admin-token", t)]);
+        self.client
+            .public_json(
+                reqwest::Method::POST,
+                "/v1/log/witnesses",
+                Some(&body),
+                hdrs.as_ref().map(|h| h.as_slice()),
+            )
+            .await
+    }
+
+    pub async fn revoke_witness(
+        &self,
+        witness_id: &str,
+        admin_token: Option<&str>,
+    ) -> Result<Value, SdkError> {
+        let path = format!("/v1/log/witnesses/{witness_id}");
+        let hdrs = admin_token.map(|t| [("x-notary-admin-token", t)]);
+        self.client
+            .public_json(
+                reqwest::Method::DELETE,
+                &path,
+                None,
+                hdrs.as_ref().map(|h| h.as_slice()),
+            )
+            .await
+    }
+
     pub async fn inclusion_proof(
         &self,
         leaf: u64,

@@ -3,10 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use chrono::{SubsecRound, Utc};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, SubsecRound, Utc};
+use notary_core::c2sp::{format_c2sp_note_line, sign_c2sp_note_line};
 use notary_core::jcs::canonicalize_struct;
 use notary_core::keys::{
     SigningKeyPair, sign_checkpoint, sign_federation_cosignature, sign_http_request,
+    sign_witness_checkpoint_at, witness_timestamp_rfc3339,
 };
 use notary_core::types::{Checkpoint, CheckpointPayload, NotaryPublicKeyInfo, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
@@ -35,6 +38,12 @@ pub trait NotarySigner: Send + Sync {
         &self,
         checkpoint_payload_jcs: &str,
     ) -> Result<String, ApiError>;
+    async fn sign_witness_checkpoint_at(
+        &self,
+        checkpoint_payload_jcs: &str,
+        witness_timestamp: DateTime<Utc>,
+    ) -> Result<String, ApiError>;
+    async fn sign_c2sp_note(&self, body: &str) -> Result<String, ApiError>;
     fn rotate_key(&self) -> NotaryPublicKeyInfo;
 }
 
@@ -232,6 +241,28 @@ impl NotarySigner for LocalDevSigner {
         ))
     }
 
+    async fn sign_witness_checkpoint_at(
+        &self,
+        checkpoint_payload_jcs: &str,
+        witness_timestamp: DateTime<Utc>,
+    ) -> Result<String, ApiError> {
+        let guard = self.inner.read().unwrap();
+        Ok(sign_witness_checkpoint_at(
+            &guard.active_key,
+            checkpoint_payload_jcs,
+            witness_timestamp,
+        ))
+    }
+
+    async fn sign_c2sp_note(&self, body: &str) -> Result<String, ApiError> {
+        let guard = self.inner.read().unwrap();
+        Ok(sign_c2sp_note_line(
+            &guard.active_key,
+            &self.notary_id,
+            body,
+        ))
+    }
+
     fn rotate_key(&self) -> NotaryPublicKeyInfo {
         let info = {
             let mut guard = self.inner.write().unwrap();
@@ -384,6 +415,31 @@ impl NotarySigner for KmsHttpSigner {
     ) -> Result<String, ApiError> {
         self.sign_bytes("NOTARY-v1/federation", checkpoint_payload_jcs)
             .await
+    }
+
+    async fn sign_witness_checkpoint_at(
+        &self,
+        checkpoint_payload_jcs: &str,
+        witness_timestamp: DateTime<Utc>,
+    ) -> Result<String, ApiError> {
+        let msg = format!(
+            "{checkpoint_payload_jcs}\0{}",
+            witness_timestamp_rfc3339(witness_timestamp)
+        );
+        self.sign_bytes("NOTARY-v1/witness", &msg).await
+    }
+
+    async fn sign_c2sp_note(&self, body: &str) -> Result<String, ApiError> {
+        let sig_str = self.sign_bytes("c2sp-note", body).await?;
+        let encoded = sig_str.strip_prefix("ed25519sig:").unwrap_or(&sig_str);
+        let bytes = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|e| ApiError::internal(format!("KMS C2SP signature decode failed: {e}")))?;
+        let arr: [u8; 64] = bytes
+            .try_into()
+            .map_err(|_| ApiError::internal("KMS C2SP signature must be 64 raw Ed25519 bytes"))?;
+        format_c2sp_note_line(&self.notary_id, &self.active_key_id(), &arr)
+            .map_err(|e| ApiError::internal(e.to_string()))
     }
 
     fn rotate_key(&self) -> NotaryPublicKeyInfo {

@@ -8,7 +8,7 @@ homepage = "https://beeqb.com"
 repository = "https://github.com/yarlabs/beeqb-notary"
 
 [dependencies]
-notary-core = { version = "0.1.0", path = "../../crates/notary-core" }
+notary-core = { version = "0.2.0", path = "../../crates/notary-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

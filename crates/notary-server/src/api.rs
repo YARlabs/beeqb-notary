@@ -3,23 +3,28 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, StatusCode, Uri, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use futures_util_or_tokio_stream::Stream;
+use notary_core::c2sp::{
+    C2SP_KEY_TYPE_ED25519, c2sp_verifier_key, format_c2sp_checkpoint_body, format_c2sp_signed_note,
+    verify_c2sp_cosignature_v1,
+};
 use notary_core::envelope::SealedEnvelope;
 use notary_core::jcs::{canonicalize_struct, parse_sha256_prefixed};
 use notary_core::keys::{
-    verify_checkpoint_signature, verify_identity_attestation, verify_witness_checkpoint,
+    ed25519_pubkey_from_key_id, verify_checkpoint_signature, verify_federation_cosignature,
+    verify_identity_attestation, verify_witness_checkpoint_at,
 };
 use notary_core::merkle::{DisclosureProof, verify_consistency_proof, verify_disclosure_proof};
 use notary_core::types::{
     Checkpoint, CheckpointPayload, CommitmentPayload, EventType, IdentityLevel, MoneyAmount,
-    PROTOCOL_VERSION, Receipt, SignedBy, SignedMandate, StorageMode, WellKnownNotary,
-    WitnessCosignature,
+    PROTOCOL_VERSION, Receipt, SignedBy, SignedMandate, StorageMode, TrustedWitness,
+    WellKnownNotary, WitnessCosignature,
 };
 use notary_core::verify_federated_receipt;
 use serde::{Deserialize, Serialize};
@@ -104,7 +109,13 @@ pub fn build_app(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
         )
         .route("/v1/log/checkpoint", get(get_checkpoint))
+        .route("/v1/log/checkpoint.txt", get(get_checkpoint_c2sp))
         .route("/v1/log/witness", post(post_witness_cosignature))
+        .route(
+            "/v1/log/witnesses",
+            get(list_witnesses).post(register_witness),
+        )
+        .route("/v1/log/witnesses/{id}", delete(revoke_witness))
         .route("/v1/log/proof/inclusion", get(get_inclusion_proof))
         .route("/v1/log/proof/consistency", get(get_consistency_proof))
         .route("/v1/log/entries", get(get_log_entries))
@@ -177,6 +188,10 @@ async fn metrics(State(state): State<AppState>) -> Result<impl IntoResponse, Api
     let peers_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM federation_peers")
         .fetch_one(&state.pool)
         .await?;
+    let witnesses_total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM witnesses WHERE active = TRUE")
+            .fetch_one(&state.pool)
+            .await?;
 
     let body = format!(
         "# HELP notary_log_tree_size Current number of leaves in the Merkle log\n\
@@ -196,7 +211,10 @@ async fn metrics(State(state): State<AppState>) -> Result<impl IntoResponse, Api
          notary_mandates_total {mandates_total}\n\
          # HELP notary_federation_peers_total Total registered federation peers\n\
          # TYPE notary_federation_peers_total gauge\n\
-         notary_federation_peers_total {peers_total}\n"
+         notary_federation_peers_total {peers_total}\n\
+         # HELP notary_witnesses_total Total active authorized witnesses\n\
+         # TYPE notary_witnesses_total gauge\n\
+         notary_witnesses_total {witnesses_total}\n"
     );
 
     Ok((
@@ -960,6 +978,133 @@ async fn get_checkpoint(State(state): State<AppState>) -> Result<Json<Checkpoint
     Ok(Json(state.signer.sign_checkpoint(ts, rhash).await?))
 }
 
+async fn get_checkpoint_c2sp(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let Json(cp) = get_checkpoint(State(state.clone())).await?;
+    let body = format_c2sp_checkpoint_body(
+        &cp.payload.notary_id,
+        cp.payload.tree_size,
+        &cp.payload.root_hash,
+    )?;
+    let mut sig_lines = vec![state.signer.sign_c2sp_note(&body).await?];
+    for cosig in &cp.witness_cosignatures {
+        if let Some(ref line) = cosig.c2sp_signature {
+            sig_lines.push(line.clone());
+        }
+    }
+    let vkey = c2sp_verifier_key(
+        &cp.payload.notary_id,
+        &cp.payload.notary_key_id,
+        C2SP_KEY_TYPE_ED25519,
+    )?;
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; charset=utf-8".to_string(),
+            ),
+            (HeaderName::from_static("x-notary-c2sp-vkey"), vkey),
+        ],
+        format_c2sp_signed_note(&body, &sig_lines),
+    ))
+}
+
+#[derive(Deserialize)]
+struct RegisterWitnessReq {
+    witness_id: String,
+    pubkey: String,
+    #[serde(default)]
+    endpoint_url: Option<String>,
+}
+
+async fn register_witness(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterWitnessReq>,
+) -> Result<(StatusCode, Json<TrustedWitness>), ApiError> {
+    check_admin_token(&state, &headers)?;
+    if req.witness_id.trim().is_empty() || req.witness_id.chars().any(char::is_whitespace) {
+        return Err(ApiError::bad_request(
+            "invalid_witness_id",
+            "witness_id must be non-empty and contain no whitespace",
+        ));
+    }
+    ed25519_pubkey_from_key_id(&req.pubkey)?;
+    if let Some(ref url) = req.endpoint_url {
+        check_webhook_url(url, state.config.webhook_allow_private)?;
+    }
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO witnesses (witness_id, pubkey, endpoint_url, active, created_at, revoked_at)
+         VALUES ($1, $2, $3, TRUE, $4, NULL)
+         ON CONFLICT (witness_id) DO UPDATE SET
+           pubkey = EXCLUDED.pubkey,
+           endpoint_url = EXCLUDED.endpoint_url,
+           active = TRUE,
+           revoked_at = NULL",
+    )
+    .bind(&req.witness_id)
+    .bind(&req.pubkey)
+    .bind(&req.endpoint_url)
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(TrustedWitness {
+            witness_id: req.witness_id,
+            pubkey: req.pubkey,
+            endpoint_url: req.endpoint_url,
+            active: true,
+        }),
+    ))
+}
+
+type WitnessRow = (String, String, Option<String>, bool);
+
+async fn list_witnesses(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let rows: Vec<WitnessRow> = sqlx::query_as(
+        "SELECT witness_id, pubkey, endpoint_url, active FROM witnesses ORDER BY created_at ASC",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let witnesses: Vec<TrustedWitness> = rows
+        .into_iter()
+        .map(
+            |(witness_id, pubkey, endpoint_url, active)| TrustedWitness {
+                witness_id,
+                pubkey,
+                endpoint_url,
+                active,
+            },
+        )
+        .collect();
+    Ok(Json(json!({ "witnesses": witnesses })))
+}
+
+async fn revoke_witness(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(witness_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    check_admin_token(&state, &headers)?;
+    let affected = sqlx::query(
+        "UPDATE witnesses SET active = FALSE, revoked_at = NOW() WHERE witness_id = $1",
+    )
+    .bind(&witness_id)
+    .execute(&state.pool)
+    .await?
+    .rows_affected();
+    if affected == 0 {
+        return Err(ApiError::not_found(
+            "witness_not_found",
+            format!("Witness '{witness_id}' not found"),
+        ));
+    }
+    Ok(Json(json!({ "witness_id": witness_id, "active": false })))
+}
+
 #[derive(Deserialize)]
 struct WitnessReq {
     tree_size: u64,
@@ -967,12 +1112,85 @@ struct WitnessReq {
     witness_key_id: String,
     timestamp: DateTime<Utc>,
     signature: String,
+    #[serde(default)]
+    c2sp_signature: Option<String>,
 }
 
 async fn post_witness_cosignature(
     State(state): State<AppState>,
     Json(req): Json<WitnessReq>,
 ) -> Result<Json<Checkpoint>, ApiError> {
+    state
+        .rate_limiter
+        .check(&format!("witness:{}", req.witness_id))?;
+
+    // Allowlist check: explicit `witnesses` table first, fallback to registered `federation_peers`.
+    let explicit: Option<(String, bool)> =
+        sqlx::query_as("SELECT pubkey, active FROM witnesses WHERE witness_id = $1")
+            .bind(&req.witness_id)
+            .fetch_optional(&state.pool)
+            .await?;
+
+    let is_peer_fallback = if let Some((pubkey, active)) = explicit {
+        if !active {
+            return Err(ApiError::forbidden(
+                "witness_not_authorized",
+                format!("Witness '{}' is revoked", req.witness_id),
+            ));
+        }
+        if pubkey != req.witness_key_id {
+            return Err(ApiError::forbidden(
+                "witness_key_mismatch",
+                format!(
+                    "witness_key_id does not match registered key for '{}'",
+                    req.witness_id
+                ),
+            ));
+        }
+        false
+    } else {
+        let peer_wk: Option<(Value,)> =
+            sqlx::query_as("SELECT well_known_json FROM federation_peers WHERE notary_id = $1")
+                .bind(&req.witness_id)
+                .fetch_optional(&state.pool)
+                .await?;
+        let Some((wk_val,)) = peer_wk else {
+            return Err(ApiError::forbidden(
+                "witness_not_authorized",
+                format!(
+                    "Witness '{}' is not registered in allowlist",
+                    req.witness_id
+                ),
+            ));
+        };
+        let wk: WellKnownNotary =
+            serde_json::from_value(wk_val).map_err(|e| ApiError::internal(e.to_string()))?;
+        if !wk
+            .public_keys
+            .iter()
+            .any(|k| k.notary_key_id == req.witness_key_id)
+        {
+            return Err(ApiError::forbidden(
+                "witness_key_mismatch",
+                format!(
+                    "witness_key_id does not match registered federation peer '{}'",
+                    req.witness_id
+                ),
+            ));
+        }
+        true
+    };
+
+    // Enforce clock skew on witness timestamp
+    let skew = (Utc::now() - req.timestamp).num_seconds().abs();
+    if skew > state.config.max_clock_skew_sec as i64 {
+        return Err(ApiError::unauthorized(
+            "stale_timestamp",
+            "Witness timestamp outside allowed clock skew",
+        ));
+    }
+    let w_ts = req.timestamp.trunc_subsecs(6);
+
     let row: Option<CheckpointRow> = sqlx::query_as(
         "SELECT tree_size, notary_id, root_hash, timestamp, notary_key_id, signature, witness_cosignatures_json, anchors_json
          FROM checkpoints WHERE tree_size = $1",
@@ -997,15 +1215,29 @@ async fn post_witness_cosignature(
         timestamp: t,
     };
     let jcs = canonicalize_struct(&payload)?;
-    verify_witness_checkpoint(&req.witness_key_id, &jcs, &req.signature)?;
+    let sig_res = verify_witness_checkpoint_at(&req.witness_key_id, &jcs, w_ts, &req.signature);
+    if sig_res.is_err() {
+        if is_peer_fallback {
+            verify_federation_cosignature(&req.witness_key_id, &jcs, &req.signature)?;
+        } else {
+            sig_res?;
+        }
+    }
+
+    if let Some(ref c2sp_sig) = req.c2sp_signature {
+        let body =
+            format_c2sp_checkpoint_body(&payload.notary_id, payload.tree_size, &payload.root_hash)?;
+        verify_c2sp_cosignature_v1(&req.witness_id, &req.witness_key_id, &body, c2sp_sig)?;
+    }
 
     let mut witnesses: Vec<WitnessCosignature> = serde_json::from_value(w_json).unwrap_or_default();
     if !witnesses.iter().any(|w| w.witness_id == req.witness_id) {
         witnesses.push(WitnessCosignature {
             witness_id: req.witness_id,
             witness_key_id: req.witness_key_id,
-            timestamp: req.timestamp,
+            timestamp: w_ts,
             signature: req.signature,
+            c2sp_signature: req.c2sp_signature,
         });
         sqlx::query("UPDATE checkpoints SET witness_cosignatures_json = $1 WHERE tree_size = $2")
             .bind(serde_json::to_value(&witnesses).unwrap())
@@ -1421,29 +1653,54 @@ async fn federation_cosign(
     let cp_jcs = canonicalize_struct(&req.checkpoint.payload)?;
     verify_checkpoint_signature(&pk.pubkey, &cp_jcs, &req.checkpoint.signature)?;
 
-    if last_size > 0
-        && (req.checkpoint.payload.tree_size as i64) > last_size
-        && let (Some(prev_root), Some(proof_strs)) = (last_root, req.consistency_proof)
-    {
-        let r1 = parse_sha256_prefixed(&prev_root)?;
-        let r2 = parse_sha256_prefixed(&req.checkpoint.payload.root_hash)?;
-        let nodes: Vec<[u8; 32]> = proof_strs
-            .iter()
-            .map(|s| parse_sha256_prefixed(s))
-            .collect::<Result<_, _>>()?;
-        if verify_consistency_proof(
-            last_size as u64,
-            req.checkpoint.payload.tree_size,
-            &r1,
-            &r2,
-            &nodes,
-        )
-        .is_err()
-        {
+    if last_size > 0 {
+        let new_size = req.checkpoint.payload.tree_size as i64;
+        if new_size < last_size {
             return Err(ApiError::conflict(
-                "commitment_conflict",
-                "Peer checkpoint failed consistency proof (split-view detected)",
+                "split_view_detected",
+                "Peer checkpoint tree_size regressed (rollback detected)",
             ));
+        }
+        if new_size == last_size {
+            if last_root.as_deref() != Some(req.checkpoint.payload.root_hash.as_str()) {
+                return Err(ApiError::conflict(
+                    "split_view_detected",
+                    "Peer checkpoint root_hash differs at same tree_size (split-view detected)",
+                ));
+            }
+        } else {
+            let proof_strs = req.consistency_proof.ok_or_else(|| {
+                ApiError::bad_request(
+                    "consistency_proof_required",
+                    format!(
+                        "consistency_proof is required when advancing peer tree_size from {last_size} to {}",
+                        req.checkpoint.payload.tree_size
+                    ),
+                )
+            })?;
+            let prev_root = last_root.ok_or_else(|| {
+                ApiError::internal("stored federation peer last_root_hash is missing")
+            })?;
+            let r1 = parse_sha256_prefixed(&prev_root)?;
+            let r2 = parse_sha256_prefixed(&req.checkpoint.payload.root_hash)?;
+            let nodes: Vec<[u8; 32]> = proof_strs
+                .iter()
+                .map(|s| parse_sha256_prefixed(s))
+                .collect::<Result<_, _>>()?;
+            if verify_consistency_proof(
+                last_size as u64,
+                req.checkpoint.payload.tree_size,
+                &r1,
+                &r2,
+                &nodes,
+            )
+            .is_err()
+            {
+                return Err(ApiError::conflict(
+                    "commitment_conflict",
+                    "Peer checkpoint failed consistency proof (split-view detected)",
+                ));
+            }
         }
     }
 
@@ -1462,8 +1719,9 @@ async fn federation_cosign(
     Ok(Json(WitnessCosignature {
         witness_id: state.signer.notary_id().to_string(),
         witness_key_id: state.signer.active_key_id(),
-        timestamp: Utc::now(),
+        timestamp: Utc::now().trunc_subsecs(6),
         signature: cosig,
+        c2sp_signature: None,
     }))
 }
 

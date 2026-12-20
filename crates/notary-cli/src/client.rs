@@ -63,6 +63,40 @@ impl NotaryHttpClient {
         Ok((status, val))
     }
 
+    pub async fn unsigned_post_json(
+        &self,
+        path_and_query: &str,
+        body: &Value,
+    ) -> Result<(u16, Value)> {
+        let url = format!("{}{}", self.base_url, path_and_query);
+        let resp = self.http.post(&url).json(body).send().await?;
+        let status = resp.status().as_u16();
+        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok((status, val))
+    }
+
+    pub async fn admin_json(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        admin_token: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value)> {
+        let url = format!("{}{}", self.base_url, path_and_query);
+        let req_method = reqwest::Method::from_bytes(method.as_bytes())?;
+        let mut req = self.http.request(req_method, &url);
+        if let Some(tok) = admin_token {
+            req = req.header("x-notary-admin-token", tok);
+        }
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req.send().await?;
+        let status = resp.status().as_u16();
+        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok((status, val))
+    }
+
     pub fn ensure_ok(status: u16, val: &Value) -> Result<()> {
         if (200..300).contains(&status) {
             Ok(())

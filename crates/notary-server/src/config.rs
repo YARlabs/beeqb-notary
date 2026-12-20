@@ -24,6 +24,8 @@ pub struct ServerConfig {
     pub rate_limit_per_min: u32,
     /// Allow webhooks to plain-http, localhost and private-network addresses (development only).
     pub webhook_allow_private: bool,
+    /// Interval in seconds for active federation peer checkpoint sync (`0` = disabled).
+    pub federation_sync_interval_sec: u64,
 }
 
 impl ServerConfig {
@@ -77,6 +79,10 @@ impl ServerConfig {
                 env::var("NOTARY_WEBHOOK_ALLOW_PRIVATE").as_deref(),
                 Ok("1") | Ok("true")
             ),
+            federation_sync_interval_sec: env::var("NOTARY_FEDERATION_SYNC_INTERVAL_SEC")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         }
     }
 }

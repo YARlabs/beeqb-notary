@@ -91,6 +91,14 @@ class NotaryClient:
     def put_json(self, path: str, body: Dict[str, Any], headers: Dict[str, str]) -> Any:
         return self._request("PUT", path, body, headers)
 
+    def delete_json(self, path: str, headers: Optional[Dict[str, str]] = None) -> Any:
+        return self._request("DELETE", path, None, headers)
+
+    def get_text(self, path: str, headers: Optional[Dict[str, str]] = None) -> str:
+        req = urllib.request.Request(f"{self.base_url}{path}", headers=dict(headers or {}), method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.read().decode("utf-8")
+
     # Discovery & health
     def healthz(self) -> Any:
         return self.get_json("/healthz")
@@ -165,6 +173,18 @@ class NotaryClient:
     # Merkle log & federation
     def log_checkpoint(self) -> Any:
         return self.get_json("/v1/log/checkpoint")
+
+    def log_checkpoint_c2sp(self) -> str:
+        return self.get_text("/v1/log/checkpoint.txt")
+
+    def log_witnesses_list(self) -> Any:
+        return self.get_json("/v1/log/witnesses")
+
+    def log_witnesses_register(self, body: Dict[str, Any], headers: Optional[Dict[str, str]] = None) -> Any:
+        return self.post_json("/v1/log/witnesses", body, headers or {})
+
+    def log_witnesses_revoke(self, witness_id: str, headers: Optional[Dict[str, str]] = None) -> Any:
+        return self.delete_json(f"/v1/log/witnesses/{urllib.parse.quote(witness_id, safe='')}", headers or {})
 
     def log_inclusion_proof(self, leaf: int, tree_size: Optional[int] = None) -> Any:
         q = f"?leaf={leaf}" + (f"&tree_size={tree_size}" if tree_size is not None else "")

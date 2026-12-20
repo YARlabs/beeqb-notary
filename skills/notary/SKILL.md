@@ -82,4 +82,5 @@ For full background, architecture, API routes, and SDKs, fetch `https://beeqb.co
 - **Inspect history:** Call `notary_chain` with `commitment_id` to get `root -> head -> pending_amendments`.
 - **Lifecycle events:** Call `notary_record_event` with `commitment_id` and `event_type` in `["fulfilled", "disputed", "settled", "revoke"]` (optional `payload_hash`).
 - **Fetch receipt:** Call `notary_receipt` with `commitment_id`.
-- **Offline verification:** Call `notary_verify` with `receipt`, `commitment`, and optionally `well_known` (auto-fetched if omitted), `mandates`, `disclosure`, and `terms_proof`.
+- **Offline verification:** Call `notary_verify` with `receipt`, `commitment`, and optionally `well_known` (auto-fetched if omitted), `mandates`, `disclosure`, `terms_proof`, `witnesses` (from `GET /v1/log/witnesses`), and `min_witnesses` to enforce independent witness quorum.
+- **External witnesses:** Operators run `notary witness run --witness-id <id> --state-file <path>` (after admin registration via `POST /v1/log/witnesses`). Public witness networks (e.g., Omniwitness) can consume the C2SP `signed-note` endpoint at `GET /v1/log/checkpoint.txt`.

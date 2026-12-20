@@ -210,12 +210,28 @@ pub struct PartySignatureRecord {
     pub signed_at: DateTime<Utc>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WitnessCosignature {
     pub witness_id: String,
     pub witness_key_id: String,
     pub timestamp: DateTime<Utc>,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c2sp_signature: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedWitness {
+    pub witness_id: String,
+    pub pubkey: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

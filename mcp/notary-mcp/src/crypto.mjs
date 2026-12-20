@@ -306,7 +306,27 @@ export function sealEvidence(plaintextBuf, evidenceRoot, recipients, requiredPri
   };
 }
 
-export function verifyReceipt({ receipt, commitment, publicKeys, termsProof }) {
+function normalizeWitnessTimestamp(tsStr) {
+  if (typeof tsStr !== "string") {
+    throw new Error(`invalid witness timestamp: ${tsStr}`);
+  }
+  const m = tsStr.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|\+00:00)$/);
+  if (!m) {
+    return new Date(tsStr).toISOString().replace(/\.000Z$/, "Z");
+  }
+  const base = m[1];
+  const fracRaw = (m[2] || "").slice(0, 6).replace(/0+$/, "");
+  return fracRaw ? `${base}.${fracRaw}Z` : `${base}Z`;
+}
+
+export function verifyReceipt({
+  receipt,
+  commitment,
+  publicKeys,
+  termsProof,
+  witnesses,
+  minWitnesses = 0,
+}) {
   const cid = computeCommitmentId(commitment);
   if (receipt.commitment_id !== cid) {
     throw new Error(`commitment_id mismatch: receipt=${receipt.commitment_id}, computed=${cid}`);
@@ -325,7 +345,8 @@ export function verifyReceipt({ receipt, commitment, publicKeys, termsProof }) {
     root_hash: cp.root_hash,
     timestamp: cp.timestamp,
   };
-  const cpMsg = Buffer.from(`NOTARY-v1/checkpoint\0${jcsCanonicalize(cpPayload)}`, "utf8");
+  const cpJcs = jcsCanonicalize(cpPayload);
+  const cpMsg = Buffer.from(`NOTARY-v1/checkpoint\0${cpJcs}`, "utf8");
   if (!verifyDomain(keyMatch.pubkey || keyMatch.notary_key_id, cpMsg, cp.signature)) {
     throw new Error("checkpoint signature verification failed");
   }
@@ -362,6 +383,43 @@ export function verifyReceipt({ receipt, commitment, publicKeys, termsProof }) {
     termsVerified = true;
   }
 
+  const verifiedWitnesses = [];
+  const trustedList = Array.isArray(witnesses) ? witnesses : [];
+  const requiredWitnesses = Number.isInteger(minWitnesses)
+    ? minWitnesses
+    : trustedList.length > 0
+      ? 1
+      : 0;
+  if (trustedList.length > 0 || requiredWitnesses > 0) {
+    for (const cosig of cp.witness_cosignatures || []) {
+      const tw = trustedList.find(
+        (w) => (w.active ?? true) && w.witness_id === cosig.witness_id,
+      );
+      if (!tw) continue;
+      if (tw.pubkey !== cosig.witness_key_id) {
+        throw new Error(
+          `witness key mismatch for '${cosig.witness_id}': receipt has '${cosig.witness_key_id}', trusted '${tw.pubkey}'`,
+        );
+      }
+      const normTs = normalizeWitnessTimestamp(cosig.timestamp);
+      const ok =
+        verifyDomain(tw.pubkey, `NOTARY-v1/witness\0${cpJcs}\0${normTs}`, cosig.signature) ||
+        verifyDomain(tw.pubkey, `NOTARY-v1/federation\0${cpJcs}`, cosig.signature) ||
+        verifyDomain(tw.pubkey, `NOTARY-v1/witness\0${cpJcs}`, cosig.signature);
+      if (!ok) {
+        throw new Error(`invalid witness cosignature from '${cosig.witness_id}'`);
+      }
+      if (!verifiedWitnesses.includes(cosig.witness_id)) {
+        verifiedWitnesses.push(cosig.witness_id);
+      }
+    }
+    if (verifiedWitnesses.length < requiredWitnesses) {
+      throw new Error(
+        `witness quorum not met: verified ${verifiedWitnesses.length}, required ${requiredWitnesses}`,
+      );
+    }
+  }
+
   return {
     commitment_id: cid,
     notary_id: cp.notary_id,
@@ -370,6 +428,7 @@ export function verifyReceipt({ receipt, commitment, publicKeys, termsProof }) {
     tree_size: cp.tree_size,
     leaf_index: receipt.leaf_index,
     verified_parties: verifiedParties,
+    verified_witnesses: verifiedWitnesses,
     terms_verified: termsVerified,
   };
 }

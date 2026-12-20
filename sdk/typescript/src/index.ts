@@ -224,6 +224,10 @@ export class NotaryClient {
 
   log = {
     checkpoint: () => this.publicFetch("GET", "/v1/log/checkpoint"),
+    checkpointC2sp: async () => {
+      const res = await fetch(`${this.baseUrl}/v1/log/checkpoint.txt`);
+      return { status: res.status, data: await res.text() };
+    },
     inclusionProof: (leaf: number, treeSize?: number) =>
       this.publicFetch("GET", `/v1/log/proof/inclusion?leaf=${leaf}${treeSize !== undefined ? `&tree_size=${treeSize}` : ""}`),
     consistencyProof: (from: number, to: number) =>
@@ -232,6 +236,21 @@ export class NotaryClient {
       this.publicFetch("GET", `/v1/log/entries?from=${from}${to !== undefined ? `&to=${to}` : ""}`),
     witness: (payload: Record<string, unknown>) =>
       this.publicFetch("POST", "/v1/log/witness", payload),
+    listWitnesses: () => this.publicFetch("GET", "/v1/log/witnesses"),
+    registerWitness: (witnessId: string, pubkey: string, endpointUrl?: string, adminToken?: string) =>
+      this.publicFetch(
+        "POST",
+        "/v1/log/witnesses",
+        { witness_id: witnessId, pubkey, endpoint_url: endpointUrl ?? null },
+        adminToken ? { "x-notary-admin-token": adminToken } : {},
+      ),
+    revokeWitness: (witnessId: string, adminToken?: string) =>
+      this.publicFetch(
+        "DELETE",
+        `/v1/log/witnesses/${encodeURIComponent(witnessId)}`,
+        undefined,
+        adminToken ? { "x-notary-admin-token": adminToken } : {},
+      ),
   };
 
   federation = {

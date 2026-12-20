@@ -9,9 +9,10 @@ use notary_core::keys::{SigningKeyPair, sign_commitment, sign_event, sign_http_r
 use notary_core::merkle::{DisclosureProof, EvidenceAttachment, EvidenceBundle};
 use notary_core::types::{
     CommitmentKind, CommitmentPayload, EventType, MoneyAmount, NotaryPublicKeyInfo,
-    PROTOCOL_VERSION, Party, Receipt, SignedBy, SignedMandate, StorageMode, WellKnownNotary,
+    PROTOCOL_VERSION, Party, Receipt, SignedBy, SignedMandate, StorageMode, TrustedWitness,
+    WellKnownNotary,
 };
-use notary_core::verify;
+use notary_core::{WitnessPolicy, verify_with_witnesses};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -524,12 +525,26 @@ impl McpServer {
                 (wk.public_keys, "server")
             };
 
-        let report = verify(
+        let trusted_witnesses: Vec<TrustedWitness> =
+            serde_json::from_value(args.get("witnesses").cloned().unwrap_or(json!([])))?;
+        let min_witnesses = args
+            .get("min_witnesses")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(if trusted_witnesses.is_empty() { 0 } else { 1 });
+        let witness_policy =
+            (!trusted_witnesses.is_empty() || min_witnesses > 0).then_some(WitnessPolicy {
+                trusted_witnesses: &trusted_witnesses,
+                min_witnesses,
+            });
+
+        let report = verify_with_witnesses(
             &receipt,
             &commitment,
             &notary_keys,
             &mandates,
             disclosure.as_ref(),
+            witness_policy.as_ref(),
         )?;
         let mut out = serde_json::to_value(report)?;
         out["notary_key_source"] = json!(key_source);
@@ -641,6 +656,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "well_known": { "type": "object", "description": "Notary discovery document; fetched from the configured server when omitted" },
                     "mandates": { "type": "array" },
                     "disclosure": { "type": "object" },
+                    "witnesses": { "type": "array", "description": "Optional trusted witness allowlist entries ({ witness_id, pubkey, active? })" },
+                    "min_witnesses": { "type": "integer", "description": "Minimum number of valid trusted witness cosignatures required" },
                     "terms_proof": { "type": "object", "description": "{ terms, salt } to check against terms_hash" }
                 }
             }
