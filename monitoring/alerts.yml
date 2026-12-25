@@ -1,0 +1,88 @@
+# Alert rules for Prometheus. In prometheus.yml:
+#
+#   rule_files: [alerts.yml]
+#   scrape_configs:
+#     - job_name: notary
+#       static_configs: [{ targets: ["127.0.0.1:8080"] }]
+#
+# /metrics needs no key: it says how many keys and commitments there are and nothing about them.
+# Keep it closed to the outside at the proxy if that is too much.
+groups:
+  - name: notary
+    rules:
+      - alert: NotaryDown
+        expr: up{job="notary"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: The notary does not answer
+
+      - alert: NotaryWriterStopped
+        expr: notary_writer_up == 0
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: Nothing can be recorded
+          description: >-
+            The writer stops when the log or the database fails, so that they cannot part. Look for the
+            last error in the log of the server, remove its cause (a full disk, a lost database) and
+            restart the server.
+
+      - alert: NotaryQueueGrows
+        expr: notary_writer_queue > 100
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: Requests arrive faster than they are recorded
+          description: "{{ $value }} commands wait for the writer."
+
+      - alert: NotaryWritesSlow
+        expr: >-
+          rate(notary_write_seconds_sum[5m]) / rate(notary_write_seconds_count[5m]) > 0.5
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: Recording takes {{ $value | humanizeDuration }} on average
+          description: The disk of the log or the database is slow.
+
+      - alert: NotaryErrors
+        expr: >-
+          sum(rate(notary_http_requests_total{status=~"5.."}[5m]))
+          / sum(rate(notary_http_requests_total[5m])) > 0.01
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of the requests fail with a server error"
+
+      - alert: NotaryRequestsSlow
+        expr: >-
+          histogram_quantile(0.95,
+            sum by (le, route) (rate(notary_http_request_seconds_bucket{route!="/v1/commitments/{id}/stream"}[5m]))) > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.route }} takes more than a second for one request in twenty"
+
+      - alert: NotaryWorkerFails
+        expr: notary_worker_failing_in_a_row >= 3
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: The background job {{ $labels.worker }} keeps failing
+          description: Its last error is in the log of the server and in /readyz.
+
+      - alert: NotaryWebhooksGivenUp
+        expr: delta(notary_webhooks_given_up[1h]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} webhook deliveries were given up"
+          description: Their receivers did not answer in time and missed these events.
+
+      # Remove this rule if you run no witnesses.
+      - alert: NotaryWithoutWitnesses
+        expr: notary_witnesses_total == 0
+        for: 1h
+        labels: { severity: info }
+        annotations:
+          summary: Nobody outside watches this log
+          description: Without a witness a rewritten history shows only to those who kept a checkpoint.

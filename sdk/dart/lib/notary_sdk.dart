@@ -5,8 +5,18 @@ import 'package:crypto/crypto.dart' as crypto;
 import 'package:cryptography/cryptography.dart';
 import 'package:http/http.dart' as http;
 
+/// RFC 8785: numbers as JavaScript writes them (`1`, not `1.0`), so that hashes agree with the
+/// server and the other SDKs.
+String _jcsNumber(num value) {
+  if (!value.isFinite) throw ArgumentError('JSON has no $value');
+  if (value == 0) return '0';
+  final text = value.toString();
+  return text.endsWith('.0') ? text.substring(0, text.length - 2) : text;
+}
+
 String jcsEncode(dynamic value) {
-  if (value == null || value is num || value is bool || value is String) {
+  if (value is num) return _jcsNumber(value);
+  if (value == null || value is bool || value is String) {
     return jsonEncode(value);
   }
   if (value is List) {
@@ -137,6 +147,14 @@ class NotaryKeyPair {
   Future<String> signKeyRotation(String oldKeyId, String newKeyId) =>
       signBytes(utf8.encode('NOTARY-v1/key-rotate\x00$oldKeyId\x00$newKeyId'));
 
+  /// Signed with the new key: whoever rotates must hold both.
+  Future<String> signKeyRotationAcceptance(String oldKeyId, String newKeyId) =>
+      signBytes(utf8.encode('NOTARY-v1/key-rotate-accept\x00$oldKeyId\x00$newKeyId'));
+
+  /// Signed with the agent's key: a mandate has no effect before that.
+  Future<String> signMandateAcceptance(String mandateId) =>
+      signBytes(utf8.encode('NOTARY-v1/mandate-accept\x00$mandateId'));
+
   Future<String> signKeyRevocation() =>
       signBytes(utf8.encode('NOTARY-v1/key-revoke\x00$keyId'));
 
@@ -155,7 +173,10 @@ class NotaryClient {
   final http.Client _http;
   final Random _rng = Random.secure();
 
-  NotaryClient(String url, {http.Client? client})
+  /// For the headers and for the body of an answer, each.
+  final Duration timeout;
+
+  NotaryClient(String url, {http.Client? client, this.timeout = const Duration(seconds: 60)})
       : baseUrl = url.endsWith('/') ? url.substring(0, url.length - 1) : url,
         _http = client ?? http.Client();
 
@@ -174,8 +195,8 @@ class NotaryClient {
       req.headers['content-type'] = 'application/json';
       req.body = jsonEncode(body);
     }
-    final streamed = await _http.send(req);
-    final resp = await http.Response.fromStream(streamed);
+    final streamed = await _http.send(req).timeout(timeout);
+    final resp = await http.Response.fromStream(streamed).timeout(timeout);
     dynamic decoded = resp.body;
     try {
       decoded = jsonDecode(resp.body);
@@ -208,8 +229,8 @@ class NotaryClient {
       ...?extraHeaders,
     });
     if (body != null) req.body = bodyStr;
-    final streamed = await _http.send(req);
-    final resp = await http.Response.fromStream(streamed);
+    final streamed = await _http.send(req).timeout(timeout);
+    final resp = await http.Response.fromStream(streamed).timeout(timeout);
     dynamic decoded = resp.body;
     try {
       decoded = jsonDecode(resp.body);
@@ -236,6 +257,7 @@ class NotaryClient {
         'new_pubkey': newKp.keyId,
         'new_enc_pubkey': newEncPubkey,
         'signature': await oldKp.signKeyRotation(oldKp.keyId, newKp.keyId),
+        'new_key_signature': await newKp.signKeyRotationAcceptance(oldKp.keyId, newKp.keyId),
       });
 
   Future<NotaryResponse> revokeKey(NotaryKeyPair kp) async =>
@@ -251,6 +273,12 @@ class NotaryClient {
       _signed(principalKp, 'POST', '/v1/mandates', body: mandate);
 
   Future<NotaryResponse> listMandates(NotaryKeyPair kp) => _signed(kp, 'GET', '/v1/mandates');
+
+  /// Agree, as the agent, to act under a mandate.
+  Future<NotaryResponse> acceptMandate(NotaryKeyPair agentKp, String mandateId) async =>
+      _signed(agentKp, 'POST', '/v1/mandates/${Uri.encodeComponent(mandateId)}/accept', body: {
+        'signature': await agentKp.signMandateAcceptance(mandateId),
+      });
 
   Future<NotaryResponse> revokeMandate(NotaryKeyPair principalKp, String mandateId) async =>
       _signed(principalKp, 'POST', '/v1/mandates/${Uri.encodeComponent(mandateId)}/revoke', body: {
@@ -269,6 +297,16 @@ class NotaryClient {
         body: body,
         extraHeaders: idempotencyKey != null ? {'idempotency-key': idempotencyKey} : null,
       );
+
+  /// Commitments of this key, newest first; `next` in the answer is [before] of the following page.
+  Future<NotaryResponse> listCommitments(NotaryKeyPair kp, {String? status, int? before, int? limit}) {
+    final query = Uri(queryParameters: {
+      if (status != null) 'status': status,
+      if (before != null) 'before': '$before',
+      if (limit != null) 'limit': '$limit',
+    }).query;
+    return _signed(kp, 'GET', '/v1/commitments${query.isEmpty ? '' : '?$query'}');
+  }
 
   Future<NotaryResponse> getCommitment(NotaryKeyPair kp, String cid) =>
       _signed(kp, 'GET', '/v1/commitments/${Uri.encodeComponent(cid)}');
@@ -312,6 +350,7 @@ class NotaryClient {
   Future<NotaryResponse> getConsistencyProof(int from, int to) =>
       _public('GET', '/v1/log/proof/consistency?from=$from&to=$to');
 
+  /// One page; `next` in the answer is where the following page starts.
   Future<NotaryResponse> getLogEntries({int from = 0, int? to}) =>
       _public('GET', '/v1/log/entries?from=$from${to != null ? '&to=$to' : ''}');
 

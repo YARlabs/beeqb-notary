@@ -1,6 +1,7 @@
-use chrono::{Duration, Utc};
+use notary_core::Timestamp;
 use notary_core::envelope::{
-    Recipient, open_evidence, seal_evidence, shamir_combine_2_of_3, shamir_split_2_of_3,
+    Recipient, SealedEnvelope, escrow_evidence, open_escrowed, open_evidence, release_share,
+    seal_evidence, shamir_combine_2_of_3, shamir_split_2_of_3,
 };
 use notary_core::jcs::{
     canonicalize_json, canonicalize_struct, compute_clauses_terms_hash, compute_terms_hash,
@@ -8,8 +9,8 @@ use notary_core::jcs::{
 };
 use notary_core::keys::{
     EncryptionKeyPair, SigningKeyPair, sign_checkpoint, sign_commitment, sign_event,
-    sign_http_request, sign_mandate, verify_commitment_signature, verify_event_signature,
-    verify_http_request_signature, verify_mandate_signature,
+    sign_http_request, sign_mandate, sign_mandate_acceptance, verify_commitment_signature,
+    verify_event_signature, verify_http_request_signature, verify_mandate_signature,
 };
 use notary_core::merkle::{
     EvidenceAttachment, EvidenceBundle, MerkleTree, empty_tree_root, hash_leaf,
@@ -24,6 +25,7 @@ use notary_core::types::{
 use notary_core::{CoreError, verify};
 use rust_decimal::Decimal;
 use serde_json::json;
+use std::time::Duration;
 
 #[test]
 fn jcs_determinism_and_rfc8785() {
@@ -278,6 +280,55 @@ fn hpke_envelope_and_shamir_2_of_3() {
     assert!(shamir_combine_2_of_3(&shares[0], &shares[0]).is_err());
 }
 
+/// Any two of three holders open escrowed evidence, whoever wrote it; one alone never does.
+#[test]
+fn escrowed_evidence_takes_two_of_three() {
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        plaintext: String,
+        holders: Vec<serde_json::Value>,
+        envelope: SealedEnvelope,
+    }
+    let vector: Vector =
+        serde_json::from_str(include_str!("../../../testdata/escrow.json")).unwrap();
+    let keys: Vec<(Recipient, EncryptionKeyPair)> = vector
+        .holders
+        .iter()
+        .map(|h| {
+            let secret = hex::decode(h["enc_secret_hex"].as_str().unwrap()).unwrap();
+            (
+                serde_json::from_value(h.clone()).unwrap(),
+                EncryptionKeyPair::from_bytes(&secret.try_into().unwrap()),
+            )
+        })
+        .collect();
+    let holders: Vec<Recipient> = keys.iter().map(|k| k.0.clone()).collect();
+    let plaintext = vector.plaintext.as_bytes();
+    let root = &vector.envelope.evidence_root;
+    let own = escrow_evidence(plaintext, root, &holders).unwrap();
+    for env in [&vector.envelope, &own] {
+        env.validate(true).unwrap();
+        assert!(env.validate(false).is_err());
+        for (i, (from, from_key)) in keys.iter().enumerate() {
+            assert!(open_evidence(env, &from.key_id, &from_key.secret).is_err());
+            for (j, (to, to_key)) in keys.iter().enumerate() {
+                let share = release_share(env, &from.key_id, &from_key.secret, to).unwrap();
+                let opened = open_escrowed(env, &to.key_id, &to_key.secret, &share);
+                assert_eq!(opened.is_ok(), i != j, "{i} {j}");
+                assert_eq!(opened.unwrap_or(plaintext.to_vec()), plaintext);
+                // The share is of use to nobody else.
+                let (third, third_key) = &keys[if i == j { (i + 1) % 3 } else { 3 - i - j }];
+                if third.key_id != to.key_id {
+                    assert!(open_escrowed(env, &third.key_id, &third_key.secret, &share).is_err());
+                }
+            }
+        }
+    }
+    assert!(escrow_evidence(plaintext, root, &holders[..2]).is_err());
+    let twice = [holders[0].clone(), holders[1].clone(), holders[0].clone()];
+    assert!(escrow_evidence(plaintext, root, &twice).is_err());
+}
+
 #[test]
 fn offline_verify_and_forward_compatibility() {
     let notary_key = SigningKeyPair::generate();
@@ -285,7 +336,7 @@ fn offline_verify_and_forward_compatibility() {
     let agent = SigningKeyPair::generate();
     let seller = SigningKeyPair::generate();
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let terms = json!({"amount": "120", "currency": "EUR", "item": "Room"});
     let terms_hash = compute_terms_hash(&[1u8; 16], &terms).unwrap();
 
@@ -319,7 +370,7 @@ fn offline_verify_and_forward_compatibility() {
         ],
         quorum: None,
         prev: None,
-        valid_until: Some(now + Duration::days(7)),
+        valid_until: Some(now + Duration::from_hours(24 * 7)),
         meta: Some(json!({"schema": "rental/v1"})),
     };
     let cid = commitment.commitment_id().unwrap();
@@ -347,14 +398,15 @@ fn offline_verify_and_forward_compatibility() {
                 value: Decimal::new(150, 0),
             }),
         },
-        valid_from: now - Duration::hours(1),
-        valid_until: now + Duration::days(1),
+        valid_from: now - Duration::from_hours(1),
+        valid_until: now + Duration::from_hours(24),
     };
     let mandate_id = mandate_payload.mandate_id().unwrap();
     let mandate = SignedMandate {
         mandate_id: mandate_id.clone(),
         payload: mandate_payload,
         signature: sign_mandate(&principal, &mandate_id),
+        agent_signature: Some(sign_mandate_acceptance(&agent, &mandate_id)),
     };
 
     let leaf_payload = LogEntryPayload::CommitmentActivated {
@@ -432,7 +484,7 @@ fn offline_verify_and_forward_compatibility() {
         notary_key_id: notary_key.key_id(),
         pubkey: notary_key.key_id(),
         active: true,
-        valid_from: now - Duration::days(1),
+        valid_from: now - Duration::from_hours(24),
         rotated_at: None,
     }];
 
@@ -495,7 +547,6 @@ fn salted_evidence_root_hides_guessable_terms() {
 
 #[test]
 fn witness_timestamp_binding_quorum_and_c2sp() {
-    use chrono::SubsecRound;
     use notary_core::c2sp::{
         C2SP_KEY_TYPE_ED25519, c2sp_verifier_key, format_c2sp_checkpoint_body,
         format_c2sp_signed_note, sign_c2sp_cosignature_v1, sign_c2sp_note_line,
@@ -509,7 +560,7 @@ fn witness_timestamp_binding_quorum_and_c2sp() {
     let alice = SigningKeyPair::generate();
     let w1 = SigningKeyPair::generate();
     let w2 = SigningKeyPair::generate();
-    let now = Utc::now().trunc_subsecs(6);
+    let now = Timestamp::now().trunc_micros();
 
     let terms_hash = compute_terms_hash(&[7u8; 16], &json!({"witness_test": true})).unwrap();
     let commitment = CommitmentPayload {
@@ -553,8 +604,13 @@ fn witness_timestamp_binding_quorum_and_c2sp() {
     let w1_sig = sign_witness_checkpoint_at(&w1, &cp_jcs, w1_ts);
     verify_witness_checkpoint_at(&w1.key_id(), &cp_jcs, w1_ts, &w1_sig).unwrap();
     assert!(
-        verify_witness_checkpoint_at(&w1.key_id(), &cp_jcs, w1_ts + Duration::seconds(5), &w1_sig)
-            .is_err(),
+        verify_witness_checkpoint_at(
+            &w1.key_id(),
+            &cp_jcs,
+            w1_ts + Duration::from_secs(5),
+            &w1_sig
+        )
+        .is_err(),
         "tampered witness timestamp must fail verification"
     );
 
@@ -590,7 +646,7 @@ fn witness_timestamp_binding_quorum_and_c2sp() {
         .is_err()
     );
 
-    let unix_secs = w1_ts.timestamp() as u64;
+    let unix_secs = w1_ts.unix() as u64;
     let w1_c2sp = sign_c2sp_cosignature_v1(&w1, "w1", &c2sp_body, unix_secs);
     let parsed_ts = verify_c2sp_cosignature_v1("w1", &w1.key_id(), &c2sp_body, &w1_c2sp).unwrap();
     assert_eq!(parsed_ts, unix_secs);
@@ -722,7 +778,7 @@ fn witness_timestamp_binding_quorum_and_c2sp() {
 
     // Tampered witness signature rejected
     let mut bad_receipt = receipt.clone();
-    bad_receipt.checkpoint.witness_cosignatures[0].timestamp += Duration::seconds(1);
+    bad_receipt.checkpoint.witness_cosignatures[0].timestamp += Duration::from_secs(1);
     assert!(
         verify_with_witnesses(
             &bad_receipt,
@@ -737,4 +793,46 @@ fn witness_timestamp_binding_quorum_and_c2sp() {
         )
         .is_err()
     );
+}
+
+/// Written by the Node implementation: evidence sealed earlier, or by another client, must stay
+/// readable whatever library this crate uses.
+#[test]
+fn opens_an_envelope_of_another_implementation() {
+    let envelope = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "cipher": "chacha20poly1305+hpke-x25519",
+        "evidence_root": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "nonce_b64": "s1F8TzssjNI2NC13",
+        "ciphertext_b64": "/jUtWPE/wcOZhsFOCn4cRisEdqPFQnNIQ9A=",
+        "wrapped_ceks": [
+            {
+                "recipient_key_id": "ed25519:a",
+                "recipient_enc_pubkey": "x25519:E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20",
+                "encapped_key_b64": "gVN9h+TCp/ptGAXmh88tjnI+LGC+f1tvPCb5nb8jBFQ=",
+                "wrapped_cek_b64": "Xd2lcZZkCZAjgSDqKuPuzPo/Rgam/JZYILJKd1Eoh2xPYWH2/K1vXH7tY+fwZ/1S"
+            }
+        ]
+    }))
+    .unwrap();
+    let secret = EncryptionKeyPair::from_bytes(&[7; 32]).secret;
+    assert_eq!(
+        open_evidence(&envelope, "ed25519:a", &secret).unwrap(),
+        b"old bundle"
+    );
+}
+
+/// `testdata/evidence.json` was written by mcp/notary-mcp: both sides must reach the same root.
+#[test]
+fn evidence_roots_agree_with_the_node_server() {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../testdata/evidence.json")).unwrap();
+    for case in cases {
+        let bundle: EvidenceBundle = serde_json::from_value(case["bundle"].clone()).unwrap();
+        assert_eq!(
+            bundle.build_evidence_tree().unwrap().0,
+            case["evidence_root"],
+            "{case}"
+        );
+    }
 }

@@ -4,9 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "notary-sdk"
-version = "0.2.0"
+version = "0.3.0"
 requires-python = ">=3.10"
 dependencies = []
+
+[project.optional-dependencies]
+# Only for notary_sdk.signing; the client and the hashes need nothing.
+signing = ["cryptography>=42"]
 
 [tool.setuptools.packages.find]
 include = ["notary_sdk*"]

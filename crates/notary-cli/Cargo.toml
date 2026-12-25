@@ -9,10 +9,10 @@ name = "notary"
 path = "src/main.rs"
 
 [dependencies]
+thiserror = { workspace = true }
 notary-core = { path = "../notary-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
 rust_decimal = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }

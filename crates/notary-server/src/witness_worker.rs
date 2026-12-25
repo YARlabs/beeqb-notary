@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{SubsecRound, Utc};
+use notary_core::Timestamp;
 use notary_core::jcs::{canonicalize_struct, parse_sha256_prefixed};
 use notary_core::keys::verify_checkpoint_signature;
 use notary_core::merkle::verify_consistency_proof;
@@ -10,255 +10,185 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::error::ApiError;
-use crate::sequencer::{SequencerCommand, SequencerHandle};
+use crate::outbound::read_body;
+use crate::sequencer::{Command, SequencerHandle};
 use crate::signer::NotarySigner;
 
-type PeerSyncRow = (String, String, i64, Option<String>, Value);
+const MAX_PEER_RESPONSE: usize = 1024 * 1024;
+
+#[derive(sqlx::FromRow)]
+struct Peer {
+    notary_id: String,
+    endpoint_url: String,
+    last_tree_size: i64,
+    last_root_hash: Option<String>,
+    well_known_json: Value,
+}
 
 /// Sync all configured federation peers once: fetch their latest checkpoint, verify its
 /// signature and RFC 9162 consistency proof against previously anchored state, anchor it
 /// in our own Merkle log, and best-effort POST our cosignature back to `{peer}/v1/log/witness`.
 ///
-/// Returns the number of peer checkpoints newly anchored.
+/// One peer's failure does not affect the others. Returns the number of peer checkpoints newly
+/// anchored.
 pub async fn sync_peers_once(
     pool: &PgPool,
     sequencer: &Arc<SequencerHandle>,
     signer: &Arc<dyn NotarySigner>,
 ) -> Result<usize, ApiError> {
-    let rows: Vec<PeerSyncRow> = sqlx::query_as(
+    let peers: Vec<Peer> = sqlx::query_as(
         "SELECT notary_id, endpoint_url, last_tree_size, last_root_hash, well_known_json
          FROM federation_peers
          WHERE endpoint_url IS NOT NULL AND endpoint_url <> ''",
     )
     .fetch_all(pool)
     .await?;
-
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| ApiError::internal(format!("failed to build HTTP client: {e}")))?;
 
-    let mut synced = 0usize;
-
-    for (peer_id, endpoint_url, last_size, last_root, wk_val) in rows {
-        let base = endpoint_url.trim_end_matches('/');
-        let wk: WellKnownNotary = match serde_json::from_value(wk_val) {
-            Ok(w) => w,
-            Err(e) => {
-                tracing::warn!(peer = %peer_id, error = %e, "invalid peer well_known_json");
-                continue;
-            }
-        };
-
-        let cp_resp = match http.get(format!("{base}/v1/log/checkpoint")).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                tracing::warn!(peer = %peer_id, status = %r.status(), "peer checkpoint fetch failed");
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!(peer = %peer_id, error = %e, "peer checkpoint fetch error");
-                continue;
-            }
-        };
-        let cp: Checkpoint = match cp_resp.json().await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(peer = %peer_id, error = %e, "peer checkpoint parse failed");
-                continue;
-            }
-        };
-
-        if cp.payload.notary_id != peer_id {
-            tracing::warn!(
-                peer = %peer_id,
-                claimed = %cp.payload.notary_id,
-                "peer checkpoint notary_id mismatch"
-            );
-            continue;
-        }
-        if cp.payload.tree_size == 0 {
-            continue;
-        }
-
-        let Some(pk) = wk
-            .public_keys
-            .iter()
-            .find(|k| k.notary_key_id == cp.payload.notary_key_id)
-        else {
-            tracing::warn!(
-                peer = %peer_id,
-                key_id = %cp.payload.notary_key_id,
-                "peer checkpoint signed by unknown notary_key_id"
-            );
-            continue;
-        };
-
-        let cp_jcs = canonicalize_struct(&cp.payload)?;
-        if let Err(e) = verify_checkpoint_signature(&pk.pubkey, &cp_jcs, &cp.signature) {
-            tracing::warn!(peer = %peer_id, error = %e, "peer checkpoint signature invalid");
-            continue;
-        }
-
-        let cp_size_i64 = cp.payload.tree_size as i64;
-        if last_size > 0 {
-            if cp_size_i64 < last_size {
-                tracing::error!(
-                    peer = %peer_id,
-                    last_size,
-                    got = cp.payload.tree_size,
-                    "peer checkpoint tree_size regressed (rollback detected)"
-                );
-                continue;
-            }
-            if cp_size_i64 == last_size {
-                if last_root.as_deref() != Some(cp.payload.root_hash.as_str()) {
-                    tracing::error!(
-                        peer = %peer_id,
-                        tree_size = cp.payload.tree_size,
-                        "peer checkpoint root_hash mismatch at same tree_size (split-view detected)"
-                    );
-                }
-                continue;
-            }
-
-            // Fetch and verify RFC 9162 consistency proof before anchoring
-            let Some(prev_root_str) = last_root.as_deref() else {
-                continue;
-            };
-            let proof_url = format!(
-                "{base}/v1/log/proof/consistency?from={last_size}&to={}",
-                cp.payload.tree_size
-            );
-            let proof_resp = match http.get(&proof_url).send().await {
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => {
-                    tracing::warn!(peer = %peer_id, status = %r.status(), "consistency proof fetch failed");
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!(peer = %peer_id, error = %e, "consistency proof fetch error");
-                    continue;
-                }
-            };
-            let proof_val: Value = match proof_resp.json().await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(peer = %peer_id, error = %e, "consistency proof parse failed");
-                    continue;
-                }
-            };
-            let proof_strs: Vec<String> = proof_val
-                .get("consistency_proof")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            let r1 = match parse_sha256_prefixed(prev_root_str) {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(peer = %peer_id, error = %e, "invalid stored prev_root");
-                    continue;
-                }
-            };
-            let r2 = match parse_sha256_prefixed(&cp.payload.root_hash) {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(peer = %peer_id, error = %e, "invalid peer root_hash");
-                    continue;
-                }
-            };
-            let nodes: Vec<[u8; 32]> = match proof_strs
-                .iter()
-                .map(|s| parse_sha256_prefixed(s))
-                .collect()
-            {
-                Ok(n) => n,
-                Err(e) => {
-                    tracing::warn!(peer = %peer_id, error = %e, "invalid proof node hash");
-                    continue;
-                }
-            };
-            if let Err(e) =
-                verify_consistency_proof(last_size as u64, cp.payload.tree_size, &r1, &r2, &nodes)
-            {
-                tracing::error!(
-                    peer = %peer_id,
-                    error = %e,
-                    "peer checkpoint failed consistency proof (split-view detected)"
-                );
-                continue;
+    let mut synced = 0;
+    for peer in peers {
+        match sync_peer(&http, &peer, sequencer, signer.as_ref()).await {
+            Ok(true) => synced += 1,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(peer = %peer.notary_id, error, "federation peer sync failed");
             }
         }
-
-        let cosig = signer.sign_federation_cosignature(&cp_jcs).await?;
-        sequencer
-            .send(|reply| SequencerCommand::AnchorPeerCheckpoint {
-                peer_notary_id: peer_id.clone(),
-                peer_tree_size: cp.payload.tree_size,
-                peer_root_hash: cp.payload.root_hash.clone(),
-                cosignature: cosig.clone(),
-                reply,
-            })
-            .await?;
-
-        // Best-effort push of a timestamp-bound witness cosignature back to peer's /v1/log/witness
-        let w_ts = Utc::now().trunc_subsecs(6);
-        let w_sig = signer.sign_witness_checkpoint_at(&cp_jcs, w_ts).await?;
-        let push_body = json!({
-            "tree_size": cp.payload.tree_size,
-            "witness_id": signer.notary_id(),
-            "witness_key_id": signer.active_key_id(),
-            "timestamp": w_ts,
-            "signature": w_sig,
-        });
-        match http
-            .post(format!("{base}/v1/log/witness"))
-            .json(&push_body)
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => {
-                tracing::info!(
-                    peer = %peer_id,
-                    tree_size = cp.payload.tree_size,
-                    "anchored and pushed witness cosignature to peer"
-                );
-            }
-            Ok(r) => {
-                tracing::warn!(
-                    peer = %peer_id,
-                    status = %r.status(),
-                    "peer rejected witness cosignature push (ensure we are registered in peer's /v1/log/witnesses)"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(peer = %peer_id, error = %e, "failed pushing witness cosignature to peer");
-            }
-        }
-
-        synced += 1;
     }
-
     Ok(synced)
 }
 
-pub fn spawn_federation_sync_worker(
-    pool: PgPool,
-    sequencer: Arc<SequencerHandle>,
-    signer: Arc<dyn NotarySigner>,
-    interval_sec: u64,
-) {
-    if interval_sec == 0 {
-        return;
+async fn get_json(http: &reqwest::Client, url: &str) -> Result<Value, String> {
+    let resp = http.get(url).send().await.map_err(|e| e.to_string())?;
+    let body = read_body(resp, MAX_PEER_RESPONSE)
+        .await
+        .map_err(|e| format!("{url}: {e}"))?;
+    serde_json::from_slice(&body).map_err(|e| format!("{url}: {e}"))
+}
+
+async fn sync_peer(
+    http: &reqwest::Client,
+    peer: &Peer,
+    sequencer: &SequencerHandle,
+    signer: &dyn NotarySigner,
+) -> Result<bool, String> {
+    let base = peer.endpoint_url.trim_end_matches('/');
+    let known: WellKnownNotary = serde_json::from_value(peer.well_known_json.clone())
+        .map_err(|e| format!("invalid well_known_json: {e}"))?;
+    let cp: Checkpoint =
+        serde_json::from_value(get_json(http, &format!("{base}/v1/log/checkpoint")).await?)
+            .map_err(|e| format!("invalid checkpoint: {e}"))?;
+    let (last_size, size) = (peer.last_tree_size as u64, cp.payload.tree_size);
+
+    if cp.payload.notary_id != peer.notary_id {
+        return Err(format!(
+            "the checkpoint is of another notary, {}",
+            cp.payload.notary_id
+        ));
     }
-    let secs = interval_sec.max(5);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(secs));
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if let Err(e) = sync_peers_once(&pool, &sequencer, &signer).await {
-                tracing::warn!(error = %e.message, "federation peer sync failed");
-            }
+    if size == 0 {
+        return Ok(false);
+    }
+    let key = known
+        .public_keys
+        .iter()
+        .find(|k| k.notary_key_id == cp.payload.notary_key_id)
+        .ok_or("the checkpoint is signed by an unknown notary_key_id")?;
+    let cp_jcs = canonicalize_struct(&cp.payload).map_err(|e| e.to_string())?;
+    verify_checkpoint_signature(&key.pubkey, &cp_jcs, &cp.signature).map_err(|e| e.to_string())?;
+
+    if last_size > 0 {
+        if size < last_size {
+            return Err(format!(
+                "ROLLBACK: the log shrank from {last_size} to {size} entries"
+            ));
         }
-    });
+        let last_root = peer
+            .last_root_hash
+            .as_deref()
+            .ok_or("the last anchored root is missing")?;
+        if size == last_size {
+            return if last_root == cp.payload.root_hash {
+                Ok(false)
+            } else {
+                Err(format!("SPLIT VIEW: another root at size {size}"))
+            };
+        }
+        let proof = get_json(
+            http,
+            &format!("{base}/v1/log/proof/consistency?from={last_size}&to={size}"),
+        )
+        .await?;
+        let proof: Vec<String> =
+            serde_json::from_value(proof["consistency_proof"].clone()).unwrap_or_default();
+        let hash = |s: &str| parse_sha256_prefixed(s).map_err(|e| e.to_string());
+        let nodes = proof
+            .iter()
+            .map(|s| hash(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        verify_consistency_proof(
+            last_size,
+            size,
+            &hash(last_root)?,
+            &hash(&cp.payload.root_hash)?,
+            &nodes,
+        )
+        .map_err(|e| format!("SPLIT VIEW: the consistency proof fails: {e}"))?;
+    }
+
+    let cosignature = signer
+        .sign_federation_cosignature(&cp_jcs)
+        .await
+        .map_err(|e| e.message)?;
+    sequencer
+        .write(Command::AnchorPeerCheckpoint {
+            peer_notary_id: peer.notary_id.clone(),
+            proven_from: last_size,
+            peer_tree_size: size,
+            peer_root_hash: cp.payload.root_hash.clone(),
+            cosignature,
+        })
+        .await
+        .map_err(|e| e.message)?;
+
+    // Best-effort push of a timestamp-bound witness cosignature back to the peer.
+    if let Err(error) = push_cosignature(http, base, &cp, &cp_jcs, signer).await {
+        tracing::warn!(peer = %peer.notary_id, error, "the peer did not take our witness cosignature (are we registered in its /v1/log/witnesses?)");
+    }
+    Ok(true)
+}
+
+async fn push_cosignature(
+    http: &reqwest::Client,
+    base: &str,
+    cp: &Checkpoint,
+    cp_jcs: &str,
+    signer: &dyn NotarySigner,
+) -> Result<(), String> {
+    let timestamp = Timestamp::now().trunc_micros();
+    let signature = signer
+        .sign_witness_checkpoint_at(cp_jcs, timestamp)
+        .await
+        .map_err(|e| e.message)?;
+    let resp = http
+        .post(format!("{base}/v1/log/witness"))
+        .json(&json!({
+            "tree_size": cp.payload.tree_size,
+            "witness_id": signer.notary_id(),
+            "witness_key_id": signer.active_key_id(),
+            "timestamp": timestamp,
+            "signature": signature,
+        }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("HTTP {}", resp.status()))
+    }
 }

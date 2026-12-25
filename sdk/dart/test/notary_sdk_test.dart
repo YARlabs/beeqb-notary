@@ -1,9 +1,88 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:notary_sdk/notary_sdk.dart';
+import 'package:notary_sdk/verify.dart';
 import 'package:test/test.dart';
 
+dynamic testdata(String name) => jsonDecode(File('../../testdata/$name').readAsStringSync());
+
 void main() {
+  test('canonical JSON and times are written as in every other language', () {
+    for (final c in testdata('jcs.json')) {
+      expect(jcsEncode(jsonDecode(c['input'])), equals(c['canonical']));
+    }
+    for (final c in testdata('timestamps.json')) {
+      if (c['canonical'] == null) {
+        expect(() => canonicalTimestamp(c['input']), throwsA(isA<VerificationException>()), reason: c['input']);
+      } else {
+        expect(canonicalTimestamp(c['input']), equals(c['canonical']));
+      }
+    }
+  });
+
+  test('receipts are judged as in every other language', () async {
+    for (final c in testdata('receipts.json')['cases']) {
+      final input = c['input'] as Map<String, dynamic>;
+      List<Json> list(String name) => ((input[name] as List?) ?? const []).cast<Json>();
+      final name = c['name'] as String;
+      final report = verifyReceipt(
+        receipt: input['receipt'] as Json,
+        commitment: input['commitment'] as Json,
+        publicKeys: list('public_keys'),
+        mandates: list('mandates'),
+        allowIncomplete: input['allow_incomplete'] == true,
+        disclosure: input['disclosure'] as Json?,
+        termsProof: input['terms_proof'] as Json?,
+        witnesses: list('witnesses'),
+        minWitnesses: input['min_witnesses'] as int?,
+      );
+      if (c['refused'] != null) {
+        await expectLater(
+          report,
+          throwsA(isA<VerificationException>().having((e) => e.message, 'message', contains(c['refused']))),
+          reason: name,
+        );
+        continue;
+      }
+      final got = await report;
+      expect({
+        'fully_signed': got.fullySigned,
+        'verified_parties': got.verifiedParties,
+        'missing_signatures': got.missingSignatures,
+        'verified_witnesses': got.verifiedWitnesses,
+        'warnings': got.warnings.length,
+      }, equals(c['accepted']), reason: name);
+    }
+  });
+
+  test('malformed input is refused', () async {
+    final good = testdata('receipts.json')['cases'][0]['input'];
+    for (final receipt in [
+      <String, dynamic>{},
+      {...good['receipt'] as Json, 'checkpoint': null},
+      {...good['receipt'] as Json, 'signatures': [1]},
+    ]) {
+      await expectLater(
+        verifyReceipt(
+          receipt: receipt,
+          commitment: good['commitment'] as Json,
+          publicKeys: (good['public_keys'] as List).cast<Json>(),
+        ),
+        throwsA(isA<VerificationException>()),
+      );
+    }
+  });
+
+  test('JCS writes numbers as JavaScript does', () {
+    for (final (value, text) in [
+      (1.0, '1'), (-0.0, '0'), (1.5, '1.5'), (1e20, '100000000000000000000'), (1e21, '1e+21'),
+      (1e-6, '0.000001'), (1.5e-7, '1.5e-7'), (0.1 + 0.2, '0.30000000000000004'),
+    ]) {
+      expect(jcsEncode(value), equals(text));
+    }
+    expect(() => jcsEncode(double.nan), throwsArgumentError);
+  });
+
   test('JCS, termsHash, commitmentId, Ed25519, and RFC 9162 inclusion proof', () async {
     final a = {
       'b': 2,
@@ -88,9 +167,11 @@ void main() {
     await client.attestKey(kp, kp2.keyId, {'provider_id': 'p1'});
     await client.createMandate(kp, {'mandate_id': 'sha256:00'});
     await client.listMandates(kp);
+    await client.acceptMandate(kp, 'sha256:00');
     await client.revokeMandate(kp, 'sha256:00');
     await client.listPendingApprovals(kp);
     await client.createCommitment(kp, {'commitment': {}}, idempotencyKey: 'idem-1');
+    await client.listCommitments(kp, status: 'active', limit: 5);
     await client.getCommitment(kp, 'sha256:01');
     await client.getCommitmentChain(kp, 'sha256:01');
     await client.addSignature(kp, 'sha256:01', {'signature': 's'});
@@ -112,7 +193,7 @@ void main() {
     await client.federationVerifyReceipt({'receipt': {}, 'commitment': {}});
 
     await srv.close(force: true);
-    expect(seen.length, equals(31));
+    expect(seen.length, equals(33));
     expect(seen, contains('GET /v1/commitments/sha256%3A01/chain'));
     expect(seen, contains('GET /healthz'));
     expect(seen, contains('PUT /v1/evidence/sha256%3A02'));

@@ -1,13 +1,17 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
+use notary_core::Timestamp;
 use notary_core::jcs::parse_sha256_prefixed;
 use sha2::{Digest, Sha256};
 
+use crate::config::env_opt;
 use crate::error::ApiError;
+use crate::log_store::sync_dir;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -39,8 +43,20 @@ impl EvidenceStore for LocalEvidenceStore {
         let hash = parse_sha256_prefixed(evidence_root)?;
         let hex_name = hex::encode(hash);
         let path = self.dir.join(format!("{hex_name}.bin"));
-        fs::write(&path, bytes)
-            .map_err(|e| ApiError::internal(format!("failed to write evidence blob: {e}")))?;
+        // Complete under its final name or not there at all, also after a crash.
+        let tmp = self
+            .dir
+            .join(format!("{hex_name}.{}.tmp", uuid::Uuid::new_v4()));
+        let written = fs::File::create(&tmp)
+            .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+            .and_then(|()| fs::rename(&tmp, &path));
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(ApiError::internal(format!(
+                "failed to write evidence blob: {e}"
+            )));
+        }
+        sync_dir(&self.dir)?;
         Ok(format!("file://{}", path.display()))
     }
 
@@ -48,8 +64,13 @@ impl EvidenceStore for LocalEvidenceStore {
         let hash = parse_sha256_prefixed(evidence_root)?;
         let hex_name = hex::encode(hash);
         let path = self.dir.join(format!("{hex_name}.bin"));
-        fs::read(&path)
-            .map_err(|_| ApiError::not_found("evidence_not_found", "Evidence blob not found"))
+        fs::read(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ApiError::not_found("evidence_not_found", "Evidence blob not found")
+            } else {
+                ApiError::internal(format!("failed to read evidence blob: {e}"))
+            }
+        })
     }
 }
 
@@ -68,13 +89,13 @@ pub struct S3EvidenceStore {
 impl S3EvidenceStore {
     pub fn from_uri(s3_uri: &str) -> Result<Self, ApiError> {
         let (bucket, prefix) = parse_s3_uri(s3_uri)?;
-        let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".into());
-        let endpoint = std::env::var("NOTARY_S3_ENDPOINT")
-            .unwrap_or_else(|_| format!("https://s3.{region}.amazonaws.com"));
-        let access_key = std::env::var("AWS_ACCESS_KEY_ID")
-            .map_err(|_| ApiError::internal("AWS_ACCESS_KEY_ID is required for S3 store"))?;
-        let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")
-            .map_err(|_| ApiError::internal("AWS_SECRET_ACCESS_KEY is required for S3 store"))?;
+        let region = env_opt("AWS_REGION").unwrap_or_else(|| "us-east-1".into());
+        let endpoint = env_opt("NOTARY_S3_ENDPOINT")
+            .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
+        let access_key = env_opt("AWS_ACCESS_KEY_ID")
+            .ok_or_else(|| ApiError::internal("AWS_ACCESS_KEY_ID is required for S3 store"))?;
+        let secret_key = env_opt("AWS_SECRET_ACCESS_KEY")
+            .ok_or_else(|| ApiError::internal("AWS_SECRET_ACCESS_KEY is required for S3 store"))?;
 
         Ok(Self {
             bucket,
@@ -83,7 +104,11 @@ impl S3EvidenceStore {
             region,
             access_key,
             secret_key,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|e| ApiError::internal(format!("failed to build HTTP client: {e}")))?,
         })
     }
 
@@ -103,7 +128,7 @@ impl S3EvidenceStore {
         method: &str,
         key: &str,
         payload: &[u8],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(String, String, String, String), ApiError> {
         let host = self
             .endpoint
@@ -114,8 +139,8 @@ impl S3EvidenceStore {
             .unwrap_or("s3.amazonaws.com");
         let canonical_uri = format!("/{}/{key}", self.bucket);
         let payload_hash = hex::encode(Sha256::digest(payload));
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date_stamp = now.format("%Y%m%d").to_string();
+        let amz_date = aws_date(now);
+        let date_stamp = amz_date[..8].to_string();
 
         let canonical_headers =
             format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
@@ -151,7 +176,8 @@ impl S3EvidenceStore {
 impl EvidenceStore for S3EvidenceStore {
     async fn put(&self, evidence_root: &str, bytes: &[u8]) -> Result<String, ApiError> {
         let key = self.object_key(evidence_root)?;
-        let (url, auth, amz_date, payload_hash) = self.sign_v4("PUT", &key, bytes, Utc::now())?;
+        let (url, auth, amz_date, payload_hash) =
+            self.sign_v4("PUT", &key, bytes, Timestamp::now())?;
         let resp = self
             .http
             .put(&url)
@@ -173,7 +199,8 @@ impl EvidenceStore for S3EvidenceStore {
 
     async fn get(&self, evidence_root: &str) -> Result<Vec<u8>, ApiError> {
         let key = self.object_key(evidence_root)?;
-        let (url, auth, amz_date, payload_hash) = self.sign_v4("GET", &key, b"", Utc::now())?;
+        let (url, auth, amz_date, payload_hash) =
+            self.sign_v4("GET", &key, b"", Timestamp::now())?;
         let resp = self
             .http
             .get(&url)
@@ -217,6 +244,12 @@ pub fn parse_s3_uri(uri: &str) -> Result<(String, String), ApiError> {
     Ok((bucket, prefix))
 }
 
+/// `20261212T120000Z`.
+fn aws_date(t: Timestamp) -> String {
+    let digits: String = t.to_string().replace(['-', ':'], "");
+    format!("{}Z", &digits[..15])
+}
+
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, ApiError> {
     let mut mac = HmacSha256::new_from_slice(key).map_err(|e| ApiError::internal(e.to_string()))?;
     mac.update(data);
@@ -242,9 +275,7 @@ mod tests {
             secret_key: "minioadmin".into(),
             http: reqwest::Client::new(),
         };
-        let dt = DateTime::parse_from_rfc3339("2026-12-12T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let dt = "2026-12-12T12:00:00.5Z".parse().unwrap();
         let (url, auth, amz_date, p_hash) = store
             .sign_v4("PUT", "prod/v1/abc.bin", b"hello", dt)
             .unwrap();

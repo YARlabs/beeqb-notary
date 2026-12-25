@@ -1,5 +1,5 @@
+use crate::timestamp::Timestamp;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -16,9 +16,9 @@ pub struct SigningKeyPair {
 impl SigningKeyPair {
     /// Generate a fresh random Ed25519 signing key pair.
     pub fn generate() -> Self {
-        let mut csprng = OsRng;
-        let signing_key = SigningKey::generate(&mut csprng);
-        Self { signing_key }
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        Self::from_bytes(&seed)
     }
 
     /// Construct from a 32-byte seed.
@@ -251,6 +251,69 @@ pub fn verify_mandate_signature(
     verify_raw(principal_key_id, &msg, signature)
 }
 
+/// Domain-separated acceptance of a mandate by its agent:
+/// `msg = "NOTARY-v1/mandate-accept\0" || mandate_id`
+///
+/// Without it a mandate has no effect: a principal cannot appoint itself over someone's key.
+pub fn sign_mandate_acceptance(agent_key: &SigningKeyPair, mandate_id: &str) -> String {
+    sign_raw(agent_key, &mandate_acceptance_message(mandate_id))
+}
+
+pub fn verify_mandate_acceptance(
+    agent_key_id: &str,
+    mandate_id: &str,
+    signature: &str,
+) -> Result<(), CoreError> {
+    verify_raw(
+        agent_key_id,
+        &mandate_acceptance_message(mandate_id),
+        signature,
+    )
+}
+
+fn mandate_acceptance_message(mandate_id: &str) -> Vec<u8> {
+    [
+        b"NOTARY-v1/mandate-accept\0".as_slice(),
+        mandate_id.as_bytes(),
+    ]
+    .concat()
+}
+
+/// Proof that the holder of the new key takes part in a rotation, signed with the **new** key:
+/// `msg = "NOTARY-v1/key-rotate-accept\0" || old_key_id || "\0" || new_key_id`
+pub fn sign_key_rotation_acceptance(
+    new_key: &SigningKeyPair,
+    old_key_id: &str,
+    new_key_id: &str,
+) -> String {
+    sign_raw(
+        new_key,
+        &rotation_acceptance_message(old_key_id, new_key_id),
+    )
+}
+
+pub fn verify_key_rotation_acceptance(
+    old_key_id: &str,
+    new_key_id: &str,
+    signature: &str,
+) -> Result<(), CoreError> {
+    verify_raw(
+        new_key_id,
+        &rotation_acceptance_message(old_key_id, new_key_id),
+        signature,
+    )
+}
+
+fn rotation_acceptance_message(old_key_id: &str, new_key_id: &str) -> Vec<u8> {
+    [
+        b"NOTARY-v1/key-rotate-accept\0".as_slice(),
+        old_key_id.as_bytes(),
+        b"\0",
+        new_key_id.as_bytes(),
+    ]
+    .concat()
+}
+
 /// Domain-separated checkpoint signature:
 /// `msg = "NOTARY-v1/checkpoint\0" || checkpoint_payload_jcs`
 pub fn sign_checkpoint(key: &SigningKeyPair, checkpoint_payload_jcs: &str) -> String {
@@ -380,9 +443,8 @@ pub fn verify_mandate_revocation(
 }
 
 /// Format a witness timestamp consistently (truncated to microseconds, RFC 3339 UTC).
-pub fn witness_timestamp_rfc3339(ts: DateTime<Utc>) -> String {
-    ts.trunc_subsecs(6)
-        .to_rfc3339_opts(SecondsFormat::AutoSi, true)
+pub fn witness_timestamp_rfc3339(ts: Timestamp) -> String {
+    ts.trunc_micros().to_string()
 }
 
 /// Domain-separated witness checkpoint cosignature (legacy, without witness timestamp):
@@ -410,7 +472,7 @@ pub fn verify_witness_checkpoint(
 pub fn sign_witness_checkpoint_at(
     key: &SigningKeyPair,
     checkpoint_payload_jcs: &str,
-    witness_timestamp: DateTime<Utc>,
+    witness_timestamp: Timestamp,
 ) -> String {
     let ts_str = witness_timestamp_rfc3339(witness_timestamp);
     let mut msg = Vec::with_capacity(19 + checkpoint_payload_jcs.len() + ts_str.len());
@@ -424,7 +486,7 @@ pub fn sign_witness_checkpoint_at(
 pub fn verify_witness_checkpoint_at(
     witness_key_id: &str,
     checkpoint_payload_jcs: &str,
-    witness_timestamp: DateTime<Utc>,
+    witness_timestamp: Timestamp,
     signature: &str,
 ) -> Result<(), CoreError> {
     let ts_str = witness_timestamp_rfc3339(witness_timestamp);

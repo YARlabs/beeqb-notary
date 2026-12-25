@@ -27,6 +27,15 @@ pub enum CoreError {
     #[error("verification failed: {0}")]
     VerificationFailed(String),
 
+    #[error("invalid commitment: {0}")]
+    InvalidCommitment(String),
+
+    #[error("invalid timestamp '{0}': RFC 3339 with a time zone is expected")]
+    InvalidTimestamp(String),
+
+    #[error("key file {0}")]
+    KeyFile(String),
+
     #[error("invalid mandate: {0}")]
     InvalidMandate(String),
 }

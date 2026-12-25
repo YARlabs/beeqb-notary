@@ -1,0 +1,3744 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "beeqb notary",
+    "version": "0.3.0",
+    "license": {
+      "name": "Apache-2.0"
+    },
+    "description": "Signed commitments in an append-only log. Requests are signed: `X-Notary-Signature` covers `NOTARY-v1/http`, the method, the path with its query, the timestamp, the nonce and the SHA-256 of the body in hex, separated by zero bytes. Only commitments with storage_mode public can be read without a signature."
+  },
+  "tags": [
+    {
+      "name": "commitments"
+    },
+    {
+      "name": "mandates"
+    },
+    {
+      "name": "keys"
+    },
+    {
+      "name": "evidence"
+    },
+    {
+      "name": "log"
+    },
+    {
+      "name": "federation"
+    },
+    {
+      "name": "admin"
+    },
+    {
+      "name": "service"
+    },
+    {
+      "name": "pages"
+    }
+  ],
+  "paths": {
+    "/": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Landing page",
+        "operationId": "landing",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/app": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Console for people",
+        "operationId": "console",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/app/console.mjs": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Script of the console",
+        "operationId": "console_script",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/app/crypto.mjs": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Encrypted keys and evidence in the browser",
+        "operationId": "console_crypto",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/app/page.mjs": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Language and theme of the pages",
+        "operationId": "console_page",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/app/verify.mjs": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "The verifier of receipts, as a JavaScript module",
+        "operationId": "console_verifier",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ui": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Moved to /app",
+        "operationId": "console_old",
+        "responses": {
+          "308": {
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/llm.txt": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Instructions for agents",
+        "operationId": "llm_txt",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/llms.txt": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "The same as /llm.txt",
+        "operationId": "llms_txt",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/skills/notary/SKILL.md": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Skill for agents",
+        "operationId": "skill",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/markdown": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "This document",
+        "operationId": "openapi",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "tags": [
+          "service"
+        ],
+        "summary": "Whether the process works; a restart helps if not",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "notary_id",
+                    "version"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string"
+                    },
+                    "notary_id": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": [
+          "service"
+        ],
+        "summary": "Whether requests can be served now",
+        "operationId": "ready",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "tree_size",
+                    "workers"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string"
+                    },
+                    "tree_size": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "workers": {
+                      "type": "object",
+                      "additionalProperties": true,
+                      "description": "The background jobs"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "tags": [
+          "service"
+        ],
+        "summary": "Metrics in the text format of Prometheus",
+        "operationId": "metrics",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/.well-known/notary": {
+      "get": {
+        "tags": [
+          "log"
+        ],
+        "summary": "Who the notary is and which keys it signs with",
+        "description": "Keep a copy: receipts are verified against these keys.",
+        "operationId": "well_known",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WellKnown"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/keys": {
+      "post": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Register a key",
+        "description": "Signed with the key itself. Repeating it is harmless.",
+        "operationId": "register_key",
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "key_id",
+                  "pubkey"
+                ],
+                "properties": {
+                  "key_id": {
+                    "$ref": "#/components/schemas/KeyId"
+                  },
+                  "pubkey": {
+                    "$ref": "#/components/schemas/KeyId"
+                  },
+                  "enc_pubkey": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/EncryptionKey"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "key_id"
+                  ],
+                  "properties": {
+                    "key_id": {
+                      "$ref": "#/components/schemas/KeyId"
+                    },
+                    "identity_level": {
+                      "$ref": "#/components/schemas/IdentityLevel"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "leaf_index": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "The entry in the log; absent if nothing had to be written"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/keys/{id}/rotate": {
+      "post": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Replace a key by a new one",
+        "operationId": "rotate_key",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "new_key_id",
+                  "new_pubkey",
+                  "signature",
+                  "new_key_signature"
+                ],
+                "properties": {
+                  "new_key_id": {
+                    "$ref": "#/components/schemas/KeyId"
+                  },
+                  "new_pubkey": {
+                    "$ref": "#/components/schemas/KeyId"
+                  },
+                  "new_enc_pubkey": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/EncryptionKey"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "signature": {
+                    "type": "string",
+                    "description": "NOTARY-v1/key-rotate, made with the old key"
+                  },
+                  "new_key_signature": {
+                    "type": "string",
+                    "description": "NOTARY-v1/key-rotate-accept, made with the new key"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "old_key_id",
+                    "new_key_id"
+                  ],
+                  "properties": {
+                    "old_key_id": {
+                      "$ref": "#/components/schemas/KeyId"
+                    },
+                    "new_key_id": {
+                      "$ref": "#/components/schemas/KeyId"
+                    },
+                    "leaf_index": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "The entry in the log; absent if nothing had to be written"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/keys/{id}/revoke": {
+      "post": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Revoke a key for good",
+        "operationId": "revoke_key",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "signature"
+                ],
+                "properties": {
+                  "signature": {
+                    "$ref": "#/components/schemas/Signature"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "key_id",
+                    "revoked_at"
+                  ],
+                  "properties": {
+                    "key_id": {
+                      "$ref": "#/components/schemas/KeyId"
+                    },
+                    "revoked_at": {
+                      "$ref": "#/components/schemas/Timestamp"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "leaf_index": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "The entry in the log; absent if nothing had to be written"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/keys/{id}/attest": {
+      "post": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Raise the identity level of a key",
+        "operationId": "attest_key",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "provider_id",
+                  "identity_level",
+                  "cert_fingerprint",
+                  "provider_signature"
+                ],
+                "properties": {
+                  "provider_id": {
+                    "type": "string"
+                  },
+                  "identity_level": {
+                    "$ref": "#/components/schemas/IdentityLevel"
+                  },
+                  "cert_fingerprint": {
+                    "type": "string"
+                  },
+                  "provider_signature": {
+                    "$ref": "#/components/schemas/Signature"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "key_id",
+                    "identity_level",
+                    "attested_by"
+                  ],
+                  "properties": {
+                    "key_id": {
+                      "$ref": "#/components/schemas/KeyId"
+                    },
+                    "identity_level": {
+                      "$ref": "#/components/schemas/IdentityLevel"
+                    },
+                    "attested_by": {
+                      "type": "string"
+                    },
+                    "leaf_index": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "The entry in the log; absent if nothing had to be written"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/identity/providers": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Trust an identity provider",
+        "operationId": "register_identity_provider",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "provider_id",
+                  "pubkey",
+                  "max_level"
+                ],
+                "properties": {
+                  "provider_id": {
+                    "type": "string"
+                  },
+                  "pubkey": {
+                    "$ref": "#/components/schemas/KeyId"
+                  },
+                  "max_level": {
+                    "$ref": "#/components/schemas/IdentityLevel"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "provider_id",
+                    "max_level"
+                  ],
+                  "properties": {
+                    "provider_id": {
+                      "type": "string"
+                    },
+                    "max_level": {
+                      "$ref": "#/components/schemas/IdentityLevel"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/mandates": {
+      "get": {
+        "tags": [
+          "mandates"
+        ],
+        "summary": "Mandates given and received",
+        "operationId": "list_mandates",
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "mandates"
+                  ],
+                  "properties": {
+                    "mandates": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "mandate",
+                          "accepted_at",
+                          "revoked_at"
+                        ],
+                        "properties": {
+                          "mandate": {
+                            "$ref": "#/components/schemas/Mandate"
+                          },
+                          "accepted_at": {
+                            "oneOf": [
+                              {
+                                "$ref": "#/components/schemas/Timestamp"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "revoked_at": {
+                            "oneOf": [
+                              {
+                                "$ref": "#/components/schemas/Timestamp"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "mandates"
+        ],
+        "summary": "Give a mandate to an agent",
+        "description": "It has no effect until the agent accepts it.",
+        "operationId": "register_mandate",
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Mandate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "mandate_id",
+                    "accepted"
+                  ],
+                  "properties": {
+                    "mandate_id": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "accepted": {
+                      "type": "boolean"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "leaf_index": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "The entry in the log; absent if nothing had to be written"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/mandates/{id}/accept": {
+      "post": {
+        "tags": [
+          "mandates"
+        ],
+        "summary": "Accept a mandate, as its agent",
+        "description": "From then on the key acts for its principal only.",
+        "operationId": "accept_mandate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "signature"
+                ],
+                "properties": {
+                  "signature": {
+                    "$ref": "#/components/schemas/Signature"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "mandate_id",
+                    "accepted_at"
+                  ],
+                  "properties": {
+                    "mandate_id": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "accepted_at": {
+                      "$ref": "#/components/schemas/Timestamp"
+                    },
+                    "leaf_index": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "The entry in the log; absent if nothing had to be written"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/mandates/{id}/revoke": {
+      "post": {
+        "tags": [
+          "mandates"
+        ],
+        "summary": "Withdraw a mandate",
+        "operationId": "revoke_mandate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "signature"
+                ],
+                "properties": {
+                  "signature": {
+                    "$ref": "#/components/schemas/Signature"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "mandate_id",
+                    "revoked_at"
+                  ],
+                  "properties": {
+                    "mandate_id": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "revoked_at": {
+                      "$ref": "#/components/schemas/Timestamp"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "leaf_index": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "The entry in the log; absent if nothing had to be written"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/approvals/pending": {
+      "get": {
+        "tags": [
+          "mandates"
+        ],
+        "summary": "What waits for a signature of the caller or of their agents",
+        "operationId": "pending_approvals",
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "pending"
+                  ],
+                  "properties": {
+                    "pending": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "commitment_id",
+                          "commitment",
+                          "created_at"
+                        ],
+                        "properties": {
+                          "commitment_id": {
+                            "$ref": "#/components/schemas/Hash"
+                          },
+                          "commitment": {
+                            "$ref": "#/components/schemas/Commitment"
+                          },
+                          "created_at": {
+                            "$ref": "#/components/schemas/Timestamp"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/commitments": {
+      "get": {
+        "tags": [
+          "commitments"
+        ],
+        "summary": "Commitments of the caller, newest first",
+        "description": "Those they are a party of, also with a key they replaced since, and those their agents signed for them.",
+        "operationId": "list_commitments",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Status"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          }
+        ],
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "commitments",
+                    "next"
+                  ],
+                  "properties": {
+                    "commitments": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "commitment_id",
+                          "status",
+                          "created_at",
+                          "commitment",
+                          "signed_by"
+                        ],
+                        "properties": {
+                          "commitment_id": {
+                            "$ref": "#/components/schemas/Hash"
+                          },
+                          "status": {
+                            "$ref": "#/components/schemas/Status"
+                          },
+                          "created_at": {
+                            "$ref": "#/components/schemas/Timestamp"
+                          },
+                          "commitment": {
+                            "$ref": "#/components/schemas/Commitment"
+                          },
+                          "signed_by": {
+                            "type": "array",
+                            "items": {
+                              "$ref": "#/components/schemas/KeyId"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "next": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "Pass it as `before` to get the next page"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "commitments"
+        ],
+        "summary": "Record a commitment with the first signature",
+        "description": "Repeating it returns the receipt again.",
+        "operationId": "create_commitment",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Another request under the same key is refused"
+            }
+          }
+        ],
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "commitment",
+                  "signature"
+                ],
+                "properties": {
+                  "commitment": {
+                    "$ref": "#/components/schemas/Commitment"
+                  },
+                  "signature": {
+                    "type": "string",
+                    "description": "NOTARY-v1/commit over commitment_id, terms_hash and the hash of parties"
+                  },
+                  "signed_by": {
+                    "$ref": "#/components/schemas/SignedBy"
+                  },
+                  "mandate_id": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/Hash"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/commitments/{id}": {
+      "get": {
+        "tags": [
+          "commitments"
+        ],
+        "summary": "A commitment with its signatures and events",
+        "operationId": "get_commitment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {},
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "commitment_id",
+                    "status",
+                    "created_at",
+                    "commitment",
+                    "signatures",
+                    "events"
+                  ],
+                  "properties": {
+                    "commitment_id": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "status": {
+                      "$ref": "#/components/schemas/Status"
+                    },
+                    "created_at": {
+                      "$ref": "#/components/schemas/Timestamp"
+                    },
+                    "commitment": {
+                      "$ref": "#/components/schemas/Commitment"
+                    },
+                    "signatures": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "party_key_id",
+                          "signed_by",
+                          "mandate_id",
+                          "principal",
+                          "signed_at"
+                        ],
+                        "properties": {
+                          "party_key_id": {
+                            "$ref": "#/components/schemas/KeyId"
+                          },
+                          "signed_by": {
+                            "$ref": "#/components/schemas/SignedBy"
+                          },
+                          "mandate_id": {
+                            "oneOf": [
+                              {
+                                "$ref": "#/components/schemas/Hash"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "principal": {
+                            "description": "The principal, if they signed for their agent",
+                            "anyOf": [
+                              {
+                                "$ref": "#/components/schemas/KeyId"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "signed_at": {
+                            "$ref": "#/components/schemas/Timestamp"
+                          }
+                        }
+                      }
+                    },
+                    "events": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "event_type",
+                          "actor_key_id",
+                          "payload_hash",
+                          "created_at"
+                        ],
+                        "properties": {
+                          "event_type": {
+                            "type": "string"
+                          },
+                          "actor_key_id": {
+                            "type": "string",
+                            "description": "Key ID, or notary:amendment"
+                          },
+                          "payload_hash": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "created_at": {
+                            "$ref": "#/components/schemas/Timestamp"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/commitments/{id}/receipt": {
+      "get": {
+        "tags": [
+          "commitments"
+        ],
+        "summary": "The receipt for its latest state",
+        "operationId": "get_receipt",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {},
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/commitments/{id}/chain": {
+      "get": {
+        "tags": [
+          "commitments"
+        ],
+        "summary": "The original, its amendments, and the one in force",
+        "operationId": "get_chain",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {},
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "commitment_id",
+                    "root",
+                    "head",
+                    "chain",
+                    "pending_amendments"
+                  ],
+                  "properties": {
+                    "commitment_id": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "root": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "head": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "chain": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "commitment_id",
+                          "status",
+                          "created_at"
+                        ],
+                        "properties": {
+                          "commitment_id": {
+                            "$ref": "#/components/schemas/Hash"
+                          },
+                          "status": {
+                            "$ref": "#/components/schemas/Status"
+                          },
+                          "created_at": {
+                            "$ref": "#/components/schemas/Timestamp"
+                          }
+                        }
+                      }
+                    },
+                    "pending_amendments": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "commitment_id",
+                          "status",
+                          "created_at"
+                        ],
+                        "properties": {
+                          "commitment_id": {
+                            "$ref": "#/components/schemas/Hash"
+                          },
+                          "status": {
+                            "$ref": "#/components/schemas/Status"
+                          },
+                          "created_at": {
+                            "$ref": "#/components/schemas/Timestamp"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/commitments/{id}/signatures": {
+      "post": {
+        "tags": [
+          "commitments"
+        ],
+        "summary": "Sign a commitment that somebody else recorded",
+        "operationId": "add_signature",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "signature"
+                ],
+                "properties": {
+                  "signature": {
+                    "type": "string",
+                    "description": "NOTARY-v1/commit over commitment_id, terms_hash and the hash of parties"
+                  },
+                  "signed_by": {
+                    "$ref": "#/components/schemas/SignedBy"
+                  },
+                  "mandate_id": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/Hash"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/commitments/{id}/events": {
+      "post": {
+        "tags": [
+          "commitments"
+        ],
+        "summary": "Report what became of it",
+        "operationId": "record_event",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "event_type",
+                  "signature"
+                ],
+                "properties": {
+                  "event_type": {
+                    "type": "string",
+                    "enum": [
+                      "fulfilled",
+                      "disputed",
+                      "settled",
+                      "revoke",
+                      "withdraw"
+                    ]
+                  },
+                  "payload_hash": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Hash of a document about the event"
+                  },
+                  "signature": {
+                    "$ref": "#/components/schemas/Signature"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/commitments/{id}/webhooks": {
+      "get": {
+        "tags": [
+          "commitments"
+        ],
+        "summary": "Webhooks for its changes",
+        "operationId": "list_webhooks",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "webhooks"
+                  ],
+                  "properties": {
+                    "webhooks": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "url",
+                          "created_by",
+                          "created_at"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "url": {
+                            "type": "string"
+                          },
+                          "created_by": {
+                            "$ref": "#/components/schemas/KeyId"
+                          },
+                          "created_at": {
+                            "$ref": "#/components/schemas/Timestamp"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "commitments"
+        ],
+        "summary": "Get its changes by HTTP",
+        "operationId": "register_webhook",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "url"
+                ],
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "format": "uri"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "commitment_id",
+                    "url",
+                    "created_at"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "commitment_id": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "url": {
+                      "type": "string"
+                    },
+                    "created_at": {
+                      "$ref": "#/components/schemas/Timestamp"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/commitments/{id}/verify-disclosure": {
+      "post": {
+        "tags": [
+          "commitments"
+        ],
+        "summary": "Check one disclosed piece of evidence",
+        "operationId": "verify_disclosure",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Disclosure"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "valid",
+                    "commitment_id",
+                    "evidence_root",
+                    "leaf_index"
+                  ],
+                  "properties": {
+                    "valid": {
+                      "type": "boolean"
+                    },
+                    "commitment_id": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "evidence_root": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "leaf_index": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/commitments/{id}/stream": {
+      "get": {
+        "tags": [
+          "commitments"
+        ],
+        "summary": "Its changes as server-sent events",
+        "description": "The event `resync` says that some were missed: read the commitment again.",
+        "operationId": "stream_commitment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {},
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/evidence/{id}": {
+      "get": {
+        "tags": [
+          "evidence"
+        ],
+        "summary": "Stored evidence, encrypted unless public",
+        "operationId": "get_evidence",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {},
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Envelope"
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "evidence"
+        ],
+        "summary": "Store evidence, once",
+        "description": "At most 50 MB. The ID is the evidence_root.",
+        "operationId": "put_evidence",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "key": [],
+            "signature": [],
+            "timestamp": [],
+            "nonce": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "storage_mode": {
+                    "$ref": "#/components/schemas/StorageMode"
+                  },
+                  "envelope": {
+                    "$ref": "#/components/schemas/Envelope"
+                  },
+                  "public_bundle": {}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "evidence_root",
+                    "storage_mode",
+                    "size_bytes"
+                  ],
+                  "properties": {
+                    "evidence_root": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "storage_mode": {
+                      "$ref": "#/components/schemas/StorageMode"
+                    },
+                    "size_bytes": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "evidence_root",
+                    "storage_mode",
+                    "size_bytes"
+                  ],
+                  "properties": {
+                    "evidence_root": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "storage_mode": {
+                      "$ref": "#/components/schemas/StorageMode"
+                    },
+                    "size_bytes": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/log/checkpoint": {
+      "get": {
+        "tags": [
+          "log"
+        ],
+        "summary": "The latest signed state of the log",
+        "operationId": "get_checkpoint",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Checkpoint"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/log/checkpoint.txt": {
+      "get": {
+        "tags": [
+          "log"
+        ],
+        "summary": "The same as a C2SP signed note",
+        "operationId": "get_checkpoint_note",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/log/witness": {
+      "post": {
+        "tags": [
+          "log"
+        ],
+        "summary": "Cosign a checkpoint, as a registered witness",
+        "operationId": "cosign_checkpoint",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "tree_size",
+                  "witness_id",
+                  "witness_key_id",
+                  "timestamp",
+                  "signature"
+                ],
+                "properties": {
+                  "tree_size": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "witness_id": {
+                    "type": "string"
+                  },
+                  "witness_key_id": {
+                    "$ref": "#/components/schemas/KeyId"
+                  },
+                  "timestamp": {
+                    "$ref": "#/components/schemas/Timestamp"
+                  },
+                  "signature": {
+                    "$ref": "#/components/schemas/Signature"
+                  },
+                  "c2sp_signature": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Checkpoint"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/log/witnesses": {
+      "get": {
+        "tags": [
+          "log"
+        ],
+        "summary": "Witnesses",
+        "operationId": "list_witnesses",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "witnesses"
+                  ],
+                  "properties": {
+                    "witnesses": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Witness"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Register a witness",
+        "operationId": "register_witness",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "witness_id",
+                  "pubkey"
+                ],
+                "properties": {
+                  "witness_id": {
+                    "type": "string"
+                  },
+                  "pubkey": {
+                    "$ref": "#/components/schemas/KeyId"
+                  },
+                  "endpoint_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "uri"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Witness"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/log/witnesses/{id}": {
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Stop accepting a witness",
+        "operationId": "revoke_witness",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "admin": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "witness_id",
+                    "active"
+                  ],
+                  "properties": {
+                    "witness_id": {
+                      "type": "string"
+                    },
+                    "active": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/log/proof/inclusion": {
+      "get": {
+        "tags": [
+          "log"
+        ],
+        "summary": "Proof that an entry is in the log",
+        "operationId": "inclusion_proof",
+        "parameters": [
+          {
+            "name": "leaf",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "tree_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "leaf_index",
+                    "tree_size",
+                    "root_hash",
+                    "inclusion_proof"
+                  ],
+                  "properties": {
+                    "leaf_index": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "tree_size": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "root_hash": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "inclusion_proof": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Hash"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/log/proof/consistency": {
+      "get": {
+        "tags": [
+          "log"
+        ],
+        "summary": "Proof that the log only grew",
+        "operationId": "consistency_proof",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "from",
+                    "to",
+                    "first_root",
+                    "second_root",
+                    "consistency_proof"
+                  ],
+                  "properties": {
+                    "from": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "to": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "first_root": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "second_root": {
+                      "$ref": "#/components/schemas/Hash"
+                    },
+                    "consistency_proof": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Hash"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/log/entries": {
+      "get": {
+        "tags": [
+          "log"
+        ],
+        "summary": "Entries of the log",
+        "description": "At most 1000 at a time; continue with `from` = `next`. `redacted`: meta of a commitment that is not public was left out, so the entry does not hash to leaf_hash.",
+        "operationId": "log_entries",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "from",
+                    "to",
+                    "next",
+                    "tree_size",
+                    "entries"
+                  ],
+                  "properties": {
+                    "from": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "to": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "next": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "tree_size": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "entries": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "leaf_index",
+                          "leaf_hash",
+                          "entry"
+                        ],
+                        "properties": {
+                          "leaf_index": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "leaf_hash": {
+                            "$ref": "#/components/schemas/Hash"
+                          },
+                          "entry": {
+                            "$ref": "#/components/schemas/LogEntry"
+                          },
+                          "redacted": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/federation/peers": {
+      "get": {
+        "tags": [
+          "federation"
+        ],
+        "summary": "Other notaries known here",
+        "operationId": "list_peers",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "peers"
+                  ],
+                  "properties": {
+                    "peers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "notary_id",
+                          "endpoint_url",
+                          "last_tree_size",
+                          "last_root_hash",
+                          "well_known"
+                        ],
+                        "properties": {
+                          "notary_id": {
+                            "type": "string"
+                          },
+                          "endpoint_url": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "last_tree_size": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "last_root_hash": {
+                            "oneOf": [
+                              {
+                                "$ref": "#/components/schemas/Hash"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "well_known": {
+                            "$ref": "#/components/schemas/WellKnown"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Register another notary",
+        "operationId": "register_peer",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "well_known"
+                ],
+                "properties": {
+                  "well_known": {
+                    "$ref": "#/components/schemas/WellKnown"
+                  },
+                  "endpoint_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "notary_id"
+                  ],
+                  "properties": {
+                    "notary_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/federation/cosign": {
+      "post": {
+        "tags": [
+          "federation"
+        ],
+        "summary": "Have a checkpoint of a registered notary cosigned",
+        "operationId": "federation_cosign",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "checkpoint"
+                ],
+                "properties": {
+                  "checkpoint": {
+                    "$ref": "#/components/schemas/Checkpoint"
+                  },
+                  "consistency_proof": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "$ref": "#/components/schemas/Hash"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WitnessCosignature"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/federation/verify-receipt": {
+      "post": {
+        "tags": [
+          "federation"
+        ],
+        "summary": "Verify a receipt of this or a registered notary",
+        "operationId": "federation_verify_receipt",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "receipt",
+                  "commitment"
+                ],
+                "properties": {
+                  "receipt": {
+                    "$ref": "#/components/schemas/Receipt"
+                  },
+                  "commitment": {
+                    "$ref": "#/components/schemas/Commitment"
+                  },
+                  "mandates": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/Mandate"
+                    }
+                  },
+                  "disclosure": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/Disclosure"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "key": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Notary-Key",
+        "description": "Key ID of the caller"
+      },
+      "signature": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Notary-Signature",
+        "description": "ed25519sig:..."
+      },
+      "timestamp": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Notary-Timestamp",
+        "description": "Unix time in seconds"
+      },
+      "nonce": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Notary-Nonce",
+        "description": "A random text, used once"
+      },
+      "admin": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Notary-Admin-Token",
+        "description": "NOTARY_ADMIN_TOKEN of the server"
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "The request was refused",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Hash": {
+        "type": "string",
+        "pattern": "^sha256:[0-9a-f]{64}$",
+        "description": "SHA-256 in hex"
+      },
+      "KeyId": {
+        "type": "string",
+        "pattern": "^ed25519:[A-Za-z0-9_-]{43}$",
+        "description": "An Ed25519 public key in base64url without padding; it is also the ID of the key"
+      },
+      "EncryptionKey": {
+        "type": "string",
+        "pattern": "^x25519:[A-Za-z0-9_-]{43}$",
+        "description": "An X25519 public key"
+      },
+      "Signature": {
+        "type": "string",
+        "pattern": "^ed25519sig:[A-Za-z0-9_-]{86}$",
+        "description": "An Ed25519 signature over a domain, a zero byte and the signed text; SPEC has the domains"
+      },
+      "Timestamp": {
+        "type": "string",
+        "format": "date-time",
+        "description": "RFC 3339 in UTC, as `2026-12-19T08:00:00.123456Z`"
+      },
+      "Kind": {
+        "type": "string",
+        "enum": [
+          "unilateral",
+          "bilateral",
+          "multilateral",
+          "purchase"
+        ]
+      },
+      "StorageMode": {
+        "type": "string",
+        "enum": [
+          "self",
+          "sealed",
+          "escrowed",
+          "public"
+        ],
+        "description": "Who can read the evidence. sealed: every recipient alone. escrowed: any two of three recipients together. self: it is not uploaded. public: everybody, and the commitment as well."
+      },
+      "Status": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "active",
+          "fulfilled",
+          "disputed",
+          "amended",
+          "revoked",
+          "withdrawn",
+          "expired"
+        ]
+      },
+      "IdentityLevel": {
+        "type": "string",
+        "enum": [
+          "L0",
+          "L1",
+          "L2",
+          "L3"
+        ]
+      },
+      "SignedBy": {
+        "type": "string",
+        "enum": [
+          "human",
+          "agent"
+        ]
+      },
+      "Amount": {
+        "type": "object",
+        "required": [
+          "currency",
+          "value"
+        ],
+        "properties": {
+          "currency": {
+            "type": "string",
+            "description": "e.g. EUR"
+          },
+          "value": {
+            "type": "string",
+            "description": "A decimal number, e.g. 120.00"
+          }
+        }
+      },
+      "Party": {
+        "type": "object",
+        "required": [
+          "key_id",
+          "role",
+          "must_sign"
+        ],
+        "properties": {
+          "key_id": {
+            "$ref": "#/components/schemas/KeyId"
+          },
+          "role": {
+            "type": "string",
+            "description": "e.g. buyer"
+          },
+          "must_sign": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Commitment": {
+        "type": "object",
+        "required": [
+          "kind",
+          "terms_hash",
+          "parties"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/Kind"
+          },
+          "terms_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "evidence_root": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "storage_mode": {
+            "$ref": "#/components/schemas/StorageMode"
+          },
+          "parties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Party"
+            }
+          },
+          "quorum": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Signatures needed; multilateral only"
+          },
+          "prev": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The commitment that this one amends"
+          },
+          "valid_until": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "meta": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Free fields; `schema` and `amount` are matched against mandates. Only the parties see it, unless storage_mode is public"
+          }
+        },
+        "description": "Its commitment_id is the hash of its canonical JSON (RFC 8785), without absent fields but with `prev: null`"
+      },
+      "Mandate": {
+        "type": "object",
+        "required": [
+          "mandate_id",
+          "principal",
+          "agent",
+          "scope",
+          "valid_from",
+          "valid_until",
+          "signature"
+        ],
+        "properties": {
+          "mandate_id": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "principal": {
+            "$ref": "#/components/schemas/KeyId"
+          },
+          "agent": {
+            "$ref": "#/components/schemas/KeyId"
+          },
+          "scope": {
+            "type": "object",
+            "required": [
+              "kinds"
+            ],
+            "properties": {
+              "kinds": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Kind"
+                }
+              },
+              "schemas": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "limits": {
+            "type": "object",
+            "properties": {
+              "max_amount": {
+                "$ref": "#/components/schemas/Amount"
+              },
+              "counterparties": {
+                "description": "Key IDs, or the word any",
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "confirm": {
+            "type": "object",
+            "properties": {
+              "above": {
+                "$ref": "#/components/schemas/Amount"
+              }
+            }
+          },
+          "valid_from": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "valid_until": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "signature": {
+            "$ref": "#/components/schemas/Signature"
+          },
+          "agent_signature": {
+            "$ref": "#/components/schemas/Signature"
+          }
+        },
+        "description": "mandate_id is the hash of the canonical JSON of everything but mandate_id and the signatures"
+      },
+      "PartySignature": {
+        "type": "object",
+        "required": [
+          "party_key_id",
+          "signed_by",
+          "signature",
+          "identity_level",
+          "signed_at"
+        ],
+        "properties": {
+          "party_key_id": {
+            "$ref": "#/components/schemas/KeyId"
+          },
+          "signed_by": {
+            "$ref": "#/components/schemas/SignedBy"
+          },
+          "mandate_id": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/KeyId"
+          },
+          "signature": {
+            "$ref": "#/components/schemas/Signature"
+          },
+          "attested_by": {
+            "type": "string"
+          },
+          "identity_level": {
+            "$ref": "#/components/schemas/IdentityLevel"
+          },
+          "signed_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        }
+      },
+      "WitnessCosignature": {
+        "type": "object",
+        "required": [
+          "witness_id",
+          "witness_key_id",
+          "timestamp",
+          "signature"
+        ],
+        "properties": {
+          "witness_id": {
+            "type": "string"
+          },
+          "witness_key_id": {
+            "$ref": "#/components/schemas/KeyId"
+          },
+          "timestamp": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "signature": {
+            "$ref": "#/components/schemas/Signature"
+          },
+          "c2sp_signature": {
+            "type": "string"
+          }
+        }
+      },
+      "TimestampAnchor": {
+        "type": "object",
+        "required": [
+          "kind",
+          "authority",
+          "anchored_at",
+          "token_b64"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "authority": {
+            "type": "string"
+          },
+          "anchored_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "token_b64": {
+            "type": "string",
+            "description": "RFC 3161 response"
+          }
+        }
+      },
+      "Checkpoint": {
+        "type": "object",
+        "required": [
+          "notary_id",
+          "notary_key_id",
+          "tree_size",
+          "root_hash",
+          "timestamp",
+          "signature"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "notary_id": {
+            "type": "string"
+          },
+          "notary_key_id": {
+            "$ref": "#/components/schemas/KeyId"
+          },
+          "tree_size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "root_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "timestamp": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "signature": {
+            "$ref": "#/components/schemas/Signature"
+          },
+          "witness_cosignatures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WitnessCosignature"
+            }
+          },
+          "timestamp_anchors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimestampAnchor"
+            }
+          }
+        },
+        "description": "The signature covers the canonical JSON of the first six fields"
+      },
+      "Receipt": {
+        "type": "object",
+        "required": [
+          "notary_id",
+          "notary_key_id",
+          "commitment_id",
+          "event",
+          "leaf_index",
+          "leaf_hash",
+          "leaf_payload",
+          "inclusion_proof",
+          "checkpoint",
+          "signatures"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "notary_id": {
+            "type": "string"
+          },
+          "notary_key_id": {
+            "$ref": "#/components/schemas/KeyId"
+          },
+          "commitment_id": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "event": {
+            "type": "string",
+            "description": "What the entry in the log is about, e.g. commitment_activated"
+          },
+          "leaf_index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "leaf_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "leaf_payload": {
+            "$ref": "#/components/schemas/LogEntry"
+          },
+          "inclusion_proof": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Hash"
+            }
+          },
+          "checkpoint": {
+            "$ref": "#/components/schemas/Checkpoint"
+          },
+          "signatures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PartySignature"
+            }
+          },
+          "witness_cosignatures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WitnessCosignature"
+            }
+          },
+          "timestamp_anchors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimestampAnchor"
+            }
+          }
+        },
+        "description": "Enough to verify a commitment offline"
+      },
+      "LogEntry": {
+        "type": "object",
+        "required": [
+          "entry_type",
+          "version",
+          "timestamp"
+        ],
+        "properties": {
+          "entry_type": {
+            "type": "string",
+            "enum": [
+              "key_registered",
+              "key_rotated",
+              "key_revoked",
+              "mandate_registered",
+              "mandate_accepted",
+              "mandate_revoked",
+              "commitment_created",
+              "signature_added",
+              "commitment_activated",
+              "event_recorded",
+              "commitment_amended",
+              "key_attested",
+              "peer_checkpoint_anchored"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "timestamp": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        },
+        "additionalProperties": true,
+        "description": "A leaf of the log. The other fields depend on entry_type"
+      },
+      "NotaryKey": {
+        "type": "object",
+        "required": [
+          "notary_key_id",
+          "pubkey",
+          "active",
+          "valid_from"
+        ],
+        "properties": {
+          "notary_key_id": {
+            "$ref": "#/components/schemas/KeyId"
+          },
+          "pubkey": {
+            "$ref": "#/components/schemas/KeyId"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "valid_from": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "rotated_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        }
+      },
+      "WellKnown": {
+        "type": "object",
+        "required": [
+          "notary_id",
+          "notary_key_id",
+          "public_keys",
+          "supported_versions",
+          "default_storage_mode",
+          "max_clock_skew_sec",
+          "rate_limits"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "notary_id": {
+            "type": "string"
+          },
+          "notary_key_id": {
+            "$ref": "#/components/schemas/KeyId"
+          },
+          "public_keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NotaryKey"
+            },
+            "description": "Also those that no longer sign: old receipts still verify with them"
+          },
+          "supported_versions": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "default_storage_mode": {
+            "$ref": "#/components/schemas/StorageMode"
+          },
+          "max_clock_skew_sec": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rate_limits": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "witness_cosignatures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WitnessCosignature"
+            }
+          },
+          "timestamp_anchors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimestampAnchor"
+            }
+          }
+        }
+      },
+      "Witness": {
+        "type": "object",
+        "required": [
+          "witness_id",
+          "pubkey"
+        ],
+        "properties": {
+          "witness_id": {
+            "type": "string"
+          },
+          "pubkey": {
+            "$ref": "#/components/schemas/KeyId"
+          },
+          "endpoint_url": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          }
+        }
+      },
+      "WrappedKey": {
+        "type": "object",
+        "required": [
+          "recipient_key_id",
+          "recipient_enc_pubkey",
+          "encapped_key_b64",
+          "wrapped_cek_b64"
+        ],
+        "properties": {
+          "recipient_key_id": {
+            "type": "string"
+          },
+          "recipient_enc_pubkey": {
+            "$ref": "#/components/schemas/EncryptionKey"
+          },
+          "encapped_key_b64": {
+            "type": "string"
+          },
+          "wrapped_cek_b64": {
+            "type": "string"
+          }
+        }
+      },
+      "Envelope": {
+        "type": "object",
+        "required": [
+          "version",
+          "cipher",
+          "evidence_root",
+          "nonce_b64",
+          "ciphertext_b64",
+          "wrapped_ceks"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "1 for sealed; 2 for escrowed, where each of three recipients has a share of the key"
+          },
+          "cipher": {
+            "type": "string"
+          },
+          "evidence_root": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "nonce_b64": {
+            "type": "string"
+          },
+          "ciphertext_b64": {
+            "type": "string"
+          },
+          "wrapped_ceks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WrappedKey"
+            }
+          }
+        }
+      },
+      "Disclosure": {
+        "type": "object",
+        "required": [
+          "evidence_root",
+          "tree_size",
+          "leaf_index",
+          "leaf_hash",
+          "leaf",
+          "inclusion_proof"
+        ],
+        "properties": {
+          "evidence_root": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "tree_size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "leaf_index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "leaf_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "leaf": {},
+          "inclusion_proof": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Hash"
+            }
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "description": "Stable, for programs. `needs_human`: the principal has to sign first"
+              },
+              "message": {
+                "type": "string",
+                "description": "For people"
+              },
+              "action_required": {
+                "type": "string"
+              },
+              "details": {}
+            }
+          }
+        }
+      }
+    }
+  }
+}

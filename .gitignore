@@ -7,6 +7,7 @@ deploy/
 docs/
 *.iml
 *.dmg
+*.gz
 
 # Env & secrets (never commit keys/certs)
 .env

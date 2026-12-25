@@ -87,13 +87,25 @@ impl ApiError {
         )
     }
 
+    /// A temporary fault; the caller may retry.
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", msg)
+    }
+
+    /// A fault of the server. The message goes to the server log, not to the caller.
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", msg)
     }
 }
 
 impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
+    fn into_response(mut self) -> Response {
+        if self.status == StatusCode::INTERNAL_SERVER_ERROR {
+            let error_id = uuid::Uuid::new_v4().to_string();
+            tracing::error!(error_id, error = %self.message, "request failed");
+            self.message = "Internal error; the server log has the details".into();
+            self.details = Some(serde_json::json!({ "error_id": error_id }));
+        }
         let body = ErrorEnvelope {
             error: ErrorBody {
                 code: self.code,
@@ -119,6 +131,9 @@ impl From<notary_core::CoreError> for ApiError {
                 Self::unauthorized("invalid_signature", m)
             }
             notary_core::CoreError::InvalidMandate(m) => Self::forbidden("scope_denied", m),
+            notary_core::CoreError::InvalidCommitment(m) => {
+                Self::bad_request("invalid_commitment", m)
+            }
             other => Self::bad_request("invalid_request", other.to_string()),
         }
     }
@@ -126,6 +141,12 @@ impl From<notary_core::CoreError> for ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
-        Self::internal(format!("database error: {e}"))
+        match e {
+            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_) => {
+                tracing::error!(error = %e, "database unavailable");
+                Self::unavailable("The database is unavailable; retry later")
+            }
+            e => Self::internal(format!("database error: {e}")),
+        }
     }
 }

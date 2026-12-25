@@ -1,56 +1,27 @@
-use chrono::{Duration, Utc};
+use notary_core::Timestamp;
 use notary_core::keys::{EncryptionKeyPair, SigningKeyPair, sign_http_request, sign_mandate};
 use notary_core::types::{
     CommitmentKind, IdentityLevel, MandateConfirm, MandateLimits, MandatePayload, MandateScope,
-    MoneyAmount, PROTOCOL_VERSION, StorageMode,
+    MoneyAmount, PROTOCOL_VERSION,
 };
 use notary_mcp::{JsonRpcRequest, McpConfig, McpServer};
 use notary_server::api::build_app;
-use notary_server::config::ServerConfig;
 use notary_server::init_state;
 use rust_decimal::Decimal;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
 use tempfile::TempDir;
 
-const ADMIN_DB_URL: &str = "postgres://notary:notary@127.0.0.1:5433/notary";
+#[path = "../../notary-server/tests/support/mod.rs"]
+mod support;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_tools_prepare_sign_needs_human_verify_and_no_key_leak() {
-    let db_name = format!("notary_mcp_test_{}", uuid::Uuid::new_v4().simple());
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(ADMIN_DB_URL)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {db_name}"))
-        .execute(&admin_pool)
-        .await
-        .unwrap();
+    let db = support::TestDb::new().await;
 
     let temp_dir = TempDir::new().unwrap();
-    let config = ServerConfig {
-        notary_id: "notary.mcp.test".into(),
-        bind_addr: "127.0.0.1:0".into(),
-        database_url: format!("postgres://notary:notary@127.0.0.1:5433/{db_name}"),
-        log_dir: temp_dir.path().join("log"),
-        evidence_dir: temp_dir.path().join("evidence"),
-        evidence_s3_uri: None,
-        kms_key_id: None,
-        kms_endpoint: None,
-        kms_pubkey: None,
-        dev_signing_key: None,
-        admin_token: None,
-        cleanup_interval_sec: 300,
-        checkpoint_interval_ms: 1000,
-        default_storage_mode: StorageMode::Sealed,
-        max_clock_skew_sec: 120,
-        tsa_url: None,
-        rate_limit_per_min: 1000,
-        webhook_allow_private: false,
-        federation_sync_interval_sec: 0,
-    };
+    let config = db.config("notary.mcp.test", temp_dir.path());
     let state = init_state(config).await.unwrap();
     let app = build_app(state.clone());
 
@@ -91,7 +62,7 @@ async fn mcp_tools_prepare_sign_needs_human_verify_and_no_key_leak() {
             "identity_level": IdentityLevel::L0,
         }))
         .unwrap();
-        let ts = Utc::now().timestamp().to_string();
+        let ts = Timestamp::now().unix().to_string();
         let nonce = uuid::Uuid::new_v4().to_string();
         let bhash = hex::encode(Sha256::digest(&body));
         let hsig = sign_http_request(sig, "POST", "/v1/keys", &ts, &nonce, &bhash);
@@ -110,7 +81,7 @@ async fn mcp_tools_prepare_sign_needs_human_verify_and_no_key_leak() {
     }
 
     // Register mandate (confirm.above = 150 EUR, max = 400 EUR)
-    let now = Utc::now();
+    let now = Timestamp::now();
     let m_payload = MandatePayload {
         version: PROTOCOL_VERSION,
         principal: principal.key_id(),
@@ -132,17 +103,18 @@ async fn mcp_tools_prepare_sign_needs_human_verify_and_no_key_leak() {
                 value: Decimal::new(150, 0),
             }),
         },
-        valid_from: now - Duration::hours(1),
-        valid_until: now + Duration::days(1),
+        valid_from: now - Duration::from_hours(1),
+        valid_until: now + Duration::from_hours(24),
     };
     let mid = m_payload.mandate_id().unwrap();
     let signed_mandate = notary_core::types::SignedMandate {
         mandate_id: mid.clone(),
         payload: m_payload,
         signature: sign_mandate(&principal, &mid),
+        agent_signature: None,
     };
     let m_body = serde_json::to_vec(&signed_mandate).unwrap();
-    let ts = Utc::now().timestamp().to_string();
+    let ts = Timestamp::now().unix().to_string();
     let nonce = uuid::Uuid::new_v4().to_string();
     let hsig = sign_http_request(
         &principal,
@@ -186,7 +158,7 @@ async fn mcp_tools_prepare_sign_needs_human_verify_and_no_key_leak() {
         .await;
     assert_eq!(
         list_resp.result.unwrap()["tools"].as_array().unwrap().len(),
-        7
+        8
     );
 
     // 2. notary_prepare_commitment (seals & uploads with principal included)
@@ -200,6 +172,7 @@ async fn mcp_tools_prepare_sign_needs_human_verify_and_no_key_leak() {
                 "arguments": {
                     "kind": "purchase",
                     "terms": { "item": "Flight", "price": "100 EUR" },
+                    "amount": { "currency": "EUR", "value": "100" },
                     "parties": [{ "key_id": agent.key_id(), "role": "buyer", "must_sign": true }],
                     "transcript_turns": [{ "from": "agent", "text": "Booking flight 100 EUR" }]
                 }
@@ -222,8 +195,7 @@ async fn mcp_tools_prepare_sign_needs_human_verify_and_no_key_leak() {
             params: json!({
                 "name": "notary_sign_or_propose",
                 "arguments": {
-                    "commitment": commitment,
-                    "amount": { "currency": "EUR", "value": "100" }
+                    "commitment": commitment
                 }
             }),
         })
@@ -327,6 +299,7 @@ async fn mcp_tools_prepare_sign_needs_human_verify_and_no_key_leak() {
                 "arguments": {
                     "kind": "purchase",
                     "terms": { "item": "Hotel", "price": "250 EUR" },
+                    "amount": { "currency": "EUR", "value": "250" },
                     "parties": [{ "key_id": agent.key_id(), "role": "buyer", "must_sign": true }]
                 }
             }),
@@ -341,8 +314,7 @@ async fn mcp_tools_prepare_sign_needs_human_verify_and_no_key_leak() {
             params: json!({
                 "name": "notary_sign_or_propose",
                 "arguments": {
-                    "commitment": c2,
-                    "amount": { "currency": "EUR", "value": "250" }
+                    "commitment": c2
                 }
             }),
         })
@@ -351,15 +323,86 @@ async fn mcp_tools_prepare_sign_needs_human_verify_and_no_key_leak() {
     assert_eq!(nh_val["action_required"], "needs_human");
     assert_eq!(nh_val["status"], "pending_human_approval");
 
-    state.pool.close().await;
-    let _ = sqlx::query(&format!(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}'"
-    ))
-    .execute(&admin_pool)
+    // 6. Over max_amount nobody has to be waited for: it is an error.
+    let call = async |name: &str, arguments: serde_json::Value| {
+        mcp.handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(7)),
+            method: "tools/call".into(),
+            params: json!({ "name": name, "arguments": arguments }),
+        })
+        .await
+        .result
+        .unwrap()
+    };
+    let prep = call(
+        "notary_prepare_commitment",
+        json!({
+            "kind": "purchase",
+            "terms": { "item": "Yacht" },
+            "amount": { "currency": "EUR", "value": "1000000" },
+            "valid_until": "2099-01-01T00:00:00Z",
+            "parties": [{ "key_id": agent.key_id(), "role": "buyer", "must_sign": true }]
+        }),
+    )
     .await;
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name}"))
-        .execute(&admin_pool)
-        .await;
+    let c3 = prep["structuredContent"]["commitment"].clone();
+    assert_eq!(c3["valid_until"], "2099-01-01T00:00:00Z");
+    let over = call("notary_sign_or_propose", json!({ "commitment": c3 })).await;
+    assert_eq!(over["isError"], true, "{over}");
+
+    // 7. A mandate of anyone but the configured principal is not accepted for the agent.
+    let stranger = SigningKeyPair::generate();
+    let sdk = |key: SigningKeyPair, method: &'static str, path: String, body: serde_json::Value| {
+        let (http, url) = (http.clone(), format!("{base_url}{path}"));
+        async move {
+            let body = body.to_string();
+            let ts = Timestamp::now().unix().to_string();
+            let nonce = uuid::Uuid::new_v4().to_string();
+            let hash = hex::encode(Sha256::digest(&body));
+            http.request(method.parse().unwrap(), url)
+                .header("content-type", "application/json")
+                .header("x-notary-key", key.key_id())
+                .header(
+                    "x-notary-signature",
+                    sign_http_request(&key, method, &path, &ts, &nonce, &hash),
+                )
+                .header("x-notary-timestamp", ts)
+                .header("x-notary-nonce", nonce)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    let reg = json!({ "key_id": stranger.key_id(), "pubkey": stranger.key_id() });
+    assert_eq!(
+        sdk(stranger.clone(), "POST", "/v1/keys".into(), reg).await,
+        201
+    );
+    let mut payload = signed_mandate.payload.clone();
+    payload.principal = stranger.key_id();
+    let foreign = notary_core::types::SignedMandate {
+        mandate_id: payload.mandate_id().unwrap(),
+        signature: sign_mandate(&stranger, &payload.mandate_id().unwrap()),
+        payload,
+        agent_signature: None,
+    };
+    let body = serde_json::to_value(&foreign).unwrap();
+    assert_eq!(
+        sdk(stranger, "POST", "/v1/mandates".into(), body).await,
+        201
+    );
+    let refused = call(
+        "notary_sign_or_propose",
+        json!({ "commitment": c2, "mandate_id": foreign.mandate_id }),
+    )
+    .await;
+    assert_eq!(refused["isError"], true, "{refused}");
+
+    drop(db);
 }
 
 #[test]
@@ -414,5 +457,5 @@ fn mcp_binary_stdio_initialize_and_tools_list() {
     let init_resp: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(init_resp["result"]["serverInfo"]["name"], "notary-mcp");
     let list_resp: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 8);
 }

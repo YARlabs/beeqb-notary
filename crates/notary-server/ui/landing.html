@@ -15,6 +15,8 @@
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f17'/%3E%3Cg transform='rotate(30 16 16)' fill='none' stroke='%23fbbf24' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='9.5' cy='16' r='4.2'/%3E%3Cline x1='13.7' y1='11.8' x2='13.7' y2='24.5'/%3E%3Cline x1='18.3' y1='8.5' x2='18.3' y2='20.2'/%3E%3Ccircle cx='22.5' cy='16' r='4.2'/%3E%3Cpath d='M18.3 8.5 Q16.3 5.5 14.5 5.2 M18.3 8.5 Q20.3 5.5 22.1 5.2' stroke-width='1.35'/%3E%3C/g%3E%3C/svg%3E">
   <style>
     :root {
+      color-scheme: dark;
+      --gold: #fbbf24;
       --bg: #0b0f17;
       --panel: #131924;
       --border: #263042;
@@ -24,6 +26,32 @@
       --ok: #3fb950;
       --warn: #d29922;
       --accent2: #8b5cf6;
+    }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f6f8fb;
+      --panel: #ffffff;
+      --border: #d5dce6;
+      --text: #17202e;
+      --muted: #55627a;
+      --accent: #1d5fd1;
+      --gold: #8a5a00;
+      --ok: #1a7f37;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme]) {
+        color-scheme: light;
+        --bg: #f6f8fb;
+        --panel: #ffffff;
+        --border: #d5dce6;
+        --text: #17202e;
+        --muted: #55627a;
+        --accent: #1d5fd1;
+        --gold: #8a5a00;
+      --ok: #1a7f37;
+      }
     }
 
     * {
@@ -97,6 +125,19 @@
     nav a:hover {
       color: var(--text);
       text-decoration: none;
+    }
+
+    .settings {
+      display: flex;
+      gap: 8px;
+    }
+
+    select {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 6px;
     }
 
     .btn {
@@ -321,125 +362,129 @@
       </svg>
       notary
     </a>
+    <div class="settings">
+      <select id="language" aria-label="Language / Язык"></select>
+      <select id="theme" aria-label="Theme"></select>
+    </div>
     <nav aria-label="Main">
-      <a href="#how">How it works</a>
-      <a href="#agents">MCP &amp; Skills</a>
-      <a href="#quickstart">Quickstart</a>
+      <a href="#how" data-t>How it works</a>
+      <a href="#agents" data-t>MCP &amp; Skills</a>
+      <a href="#quickstart" data-t>Quickstart</a>
       <a href="/llm.txt">llm.txt</a>
-      <a href="https://yar.ink/docs/notary/overview" target="_blank" rel="noopener">Documentation</a>
-      <a href="https://github.com/yarlabs/beeqb-notary" target="_blank" rel="noopener">Source code</a>
-      <a href="/.well-known/notary">Notary keys</a>
-      <a class="btn btn-primary" href="/app">Open console</a>
+      <a href="https://yar.ink/docs/notary/overview" target="_blank" rel="noopener" data-t>Documentation</a>
+      <a href="https://github.com/yarlabs/beeqb-notary" target="_blank" rel="noopener" data-t>Source code</a>
+      <a href="/.well-known/notary" data-t>Notary keys</a>
+      <a class="btn btn-primary" href="/app" data-t>Open console</a>
     </nav>
   </header>
 
   <main>
     <section class="hero">
-      <div class="pill">Independent, free and open source</div>
-      <h1>Prove who agreed to what terms, and not later than when.</h1>
-      <p>
+      <div class="pill" data-t>Independent, free and open source</div>
+      <h1 data-t>Prove who agreed to what terms, and not later than when.</h1>
+      <p data-t>
         <strong>beeqb notary</strong> is a standalone notarization service for people, organizations and AI agents.
         It keeps hashes and signatures, never the terms, writes every step to an append-only public log,
         and gives each party a receipt that anyone can check offline.
       </p>
       <div class="cta">
-        <a class="btn btn-primary" href="/app">Open the console</a>
-        <a class="btn" href="/app#verify">Verify a receipt</a>
-        <a class="btn" href="https://yar.ink/docs/notary/overview" target="_blank" rel="noopener">Read the docs</a>
+        <a class="btn btn-primary" href="/app" data-t>Open the console</a>
+        <a class="btn" href="/app#verify" data-t>Verify a receipt</a>
+        <a class="btn" href="https://yar.ink/docs/notary/overview" target="_blank" rel="noopener" data-t>Read the docs</a>
       </div>
       <div class="live-bar" id="liveStats" aria-live="polite">
-        <span>Notary: <strong id="statNode">…</strong></span>
-        <span>Log entries: <strong id="statSize">…</strong></span>
-        <span>Default evidence storage: <strong id="statStorage">…</strong></span>
+        <span><span data-t>Notary</span>: <strong id="statNode">…</strong></span>
+        <span><span data-t>Log entries</span>: <strong id="statSize">…</strong></span>
+        <span><span data-t>Default evidence storage</span>: <strong id="statStorage">…</strong></span>
       </div>
     </section>
 
     <section id="how">
-      <h2>How it works</h2>
-      <p class="lead">The terms stay with the parties. The notary only sees a salted fingerprint and the parties'
+      <h2 data-t>How it works</h2>
+      <p class="lead" data-t>The terms stay with the parties. The notary only sees a salted fingerprint and the parties'
         signatures.</p>
       <div class="steps">
         <div class="card">
-          <h3>Hash the terms</h3>
-          <p>Each client computes <code>terms_hash = SHA-256(salt ‖ canonical JSON of the terms)</code>. The text and
+          <h3 data-t>Hash the terms</h3>
+          <p data-t>Each client computes <code>terms_hash = SHA-256(salt ‖ canonical JSON of the terms)</code>. The text and
             the salt never leave the parties.</p>
         </div>
         <div class="card">
-          <h3>Sign</h3>
-          <p>Every party signs the commitment with its own Ed25519 key. An AI agent signs only within a mandate its
-            human principal signed.</p>
+          <h3 data-t>Sign</h3>
+          <p data-t>Every party signs the commitment with its own Ed25519 key. An AI agent signs only within a mandate that its
+            human principal signed and the agent accepted.</p>
         </div>
         <div class="card">
-          <h3>Log</h3>
-          <p>The notary appends each signature and event to an RFC 9162 Merkle log and signs a checkpoint of the whole
+          <h3 data-t>Log</h3>
+          <p data-t>The notary appends each signature and event to an RFC 9162 Merkle log and signs a checkpoint of the whole
             log.</p>
         </div>
         <div class="card">
-          <h3>Verify anywhere</h3>
-          <p>The receipt carries the proof that the entry is in the log. Anyone with the notary's public key can check
+          <h3 data-t>Verify anywhere</h3>
+          <p data-t>The receipt carries the proof that the entry is in the log. Anyone with the notary's public key can check
             it — no account, no network.</p>
         </div>
       </div>
     </section>
 
     <section>
-      <h2>What you get</h2>
+      <h2 data-t>What you get</h2>
       <div class="grid">
         <div class="card">
-          <h3>No plaintext on the server</h3>
-          <p>Only <code>terms_hash</code>, <code>evidence_root</code> and signatures reach the notary. Evidence bundles
+          <h3 data-t>No plaintext on the server</h3>
+          <p data-t>Only <code>terms_hash</code>, <code>evidence_root</code> and signatures reach the notary. Evidence bundles
             are <code>sealed</code> by default: encrypted on the client so the notary stores ciphertext it cannot read.
           </p>
         </div>
         <div class="card">
-          <h3>Tamper-evident history</h3>
-          <p>The log only grows. Inclusion and consistency proofs, independent witnesses and optional RFC 3161
+          <h3 data-t>Tamper-evident history</h3>
+          <p data-t>The log only grows. Inclusion and consistency proofs, independent witnesses and optional RFC 3161
             timestamps make a rewritten history detectable.</p>
         </div>
         <div class="card">
-          <h3>Agents with limits</h3>
-          <p>A principal signs a mandate with kinds, amounts and counterparties. Above <code>confirm.above</code> the
+          <h3 data-t>Agents with limits</h3>
+          <p data-t>A principal signs a mandate with kinds, amounts and counterparties. Above <code>confirm.above</code> the
             deal waits for the human (<code>422 needs_human</code>).</p>
         </div>
         <div class="card">
-          <h3>Amendments and lifecycle</h3>
-          <p>An amendment links to the agreement it changes and needs every original signer. Fulfilled, disputed,
+          <h3 data-t>Amendments and lifecycle</h3>
+          <p data-t>An amendment links to the agreement it changes and needs every original signer. Fulfilled, disputed,
             settled and revoked are signed events, not editable fields.</p>
         </div>
         <div class="card">
-          <h3>Offline verification</h3>
-          <p><code>receipt.json</code>, <code>commitment.json</code> and the notary's public keys are all it takes: in
+          <h3 data-t>Offline verification</h3>
+          <p data-t><code>receipt.json</code>, <code>commitment.json</code> and the notary's public keys are all it takes: in
             the browser console, the CLI or any SDK.</p>
         </div>
         <div class="card">
-          <h3>Run your own node</h3>
-          <p>Self-host with PostgreSQL, keep the notary key in your KMS or HSM, and cross-sign checkpoints with peer
+          <h3 data-t>Run your own node</h3>
+          <p data-t>Self-host with PostgreSQL, keep the notary key in your KMS or HSM, and cross-sign checkpoints with peer
             notaries.</p>
         </div>
       </div>
     </section>
 
     <section>
-      <h2>What beeqb notary does not do</h2>
+      <h2 data-t>What beeqb notary does not do</h2>
       <ul class="not-list">
-        <li><strong>It does not store your contracts.</strong> If every party loses the terms (or the salt), only the
+        <li data-t><strong>It does not store your contracts.</strong> If every party loses the terms (or the salt), only the
           fact, the parties, the time and the hash remain.</li>
-        <li><strong>It does not move money.</strong> It is not a payment processor or an escrow account.</li>
-        <li><strong>It does not judge disputes.</strong> It records that a party disputed or settled; deciding who is
+        <li data-t><strong>It does not move money.</strong> It is not a payment processor or an escrow account.</li>
+        <li data-t><strong>It does not judge disputes.</strong> It records that a party disputed or settled; deciding who is
           right is up to the parties, an arbitrator or a court.</li>
-        <li><strong>It is not a qualified electronic signature by itself.</strong> Identity is a key; links to a
+        <li data-t><strong>It is not a qualified electronic signature by itself.</strong> Identity is a key; links to a
           verified person are optional attestations (levels L1–L3) from identity providers.</li>
       </ul>
     </section>
 
     <section id="agents">
-      <h2>Quick install for AI agents (MCP &amp; Skills)</h2>
+      <h2 data-t>Quick install for AI agents (MCP &amp; Skills)</h2>
       <div class="code-box">
-        <h3>1. Give any AI agent full context</h3>
-        <p style="margin:0 0 10px;color:var(--muted);font-size:14px;">
+        <h3 data-t>1. Give any AI agent full context</h3>
+        <p style="margin:0 0 10px;color:var(--muted);font-size:14px;" data-t>
           Point your agent to <a href="/llm.txt" style="color:var(--gold);"><code><span class="origin">https://beeqb.com</span>/llm.txt</code></a> (also available at <code>/llms.txt</code>) so it can explain beeqb notary, guide setup, and answer any questions.
         </p>
-        <h3>2. Install the Notary Agent Skill (1 command)</h3>
+        <h3 data-t>2. Install the Notary Agent Skill (1 command)</h3>
         <pre><code># Generic / Codex / Cursor / OpenClaw
 mkdir -p ~/.agents/skills/notary &amp;&amp; curl -fsSL <span class="origin">https://beeqb.com</span>/skills/notary/SKILL.md -o ~/.agents/skills/notary/SKILL.md
 
@@ -448,7 +493,7 @@ mkdir -p ~/.claude/skills/notary &amp;&amp; curl -fsSL <span class="origin">http
 
 # Antigravity
 mkdir -p ~/.gemini/antigravity/skills/notary &amp;&amp; curl -fsSL <span class="origin">https://beeqb.com</span>/skills/notary/SKILL.md -o ~/.gemini/antigravity/skills/notary/SKILL.md</code></pre>
-        <h3>3. Connect <code>notary-mcp</code> via <code>npx</code> (no Rust required; keys stay local)</h3>
+        <h3 data-t>3. Connect <code>notary-mcp</code> via <code>npx</code> (no Rust required; keys stay local)</h3>
         <pre><code>{
   "mcpServers": {
     "beeqb-notary": {
@@ -460,7 +505,7 @@ mkdir -p ~/.gemini/antigravity/skills/notary &amp;&amp; curl -fsSL <span class="
     }
   }
 }</code></pre>
-        <p style="margin:0 0 10px;color:var(--muted);font-size:13px;">
+        <p style="margin:0 0 10px;color:var(--muted);font-size:13px;" data-t>
           On first use, <code>notary-mcp</code> automatically generates an Ed25519 + X25519 keypair at <code>~/.notary/agent.key</code> (<code>0600</code>) and registers it on the server.
           Prefer native Rust? Install <code>cargo install --path crates/notary-mcp</code> from the repo.
         </p>
@@ -468,19 +513,19 @@ mkdir -p ~/.gemini/antigravity/skills/notary &amp;&amp; curl -fsSL <span class="
     </section>
 
     <section id="quickstart">
-      <h2>Quickstart</h2>
+      <h2 data-t>Quickstart</h2>
       <div class="code-box">
-        <h3>Get the <code>notary</code> CLI</h3>
+        <h3 data-t>Get the <code>notary</code> CLI</h3>
         <pre><code>git clone https://github.com/yarlabs/beeqb-notary
 cd beeqb-notary
 cargo install --path crates/notary-cli</code></pre>
-        <h3>Create a key and register it on this notary</h3>
+        <h3 data-t>Create a key and register it on this notary</h3>
         <pre><code>notary --server <span class="origin">https://beeqb.com</span> keys generate
 notary --server <span class="origin">https://beeqb.com</span> keys register</code></pre>
-        <h3>Verify a receipt offline</h3>
+        <h3 data-t>Verify a receipt offline</h3>
         <pre><code>curl -s <span class="origin">https://beeqb.com</span>/.well-known/notary &gt; notary-keys.json
 notary verify receipt.json --commitment commitment.json --notary-keys notary-keys.json</code></pre>
-        <h3>Run your own node</h3>
+        <h3 data-t>Run your own node</h3>
         <pre><code>docker compose --profile server up --build -d</code></pre>
       </div>
     </section>
@@ -495,18 +540,18 @@ notary verify receipt.json --commitment commitment.json --notary-keys notary-key
       &nbsp;&middot;&nbsp;
       <a href="/skills/notary/SKILL.md">SKILL.md</a>
       &nbsp;&middot;&nbsp;
-      <a href="https://yar.ink/docs/notary/overview" target="_blank" rel="noopener">Documentation</a>
+      <a href="https://yar.ink/docs/notary/overview" target="_blank" rel="noopener" data-t>Documentation</a>
       &nbsp;&middot;&nbsp;
       Powered by <a href="https://yar.ink" target="_blank" rel="noopener"><strong>YAR.INK</strong></a>
     </div>
   </footer>
 
-  <script>
+  <script type="module">
+    import { preferences } from '/app/page.mjs';
+    const showOrigin = () => document.querySelectorAll('.origin').forEach((n) => { n.textContent = location.origin; });
+    preferences(showOrigin);
+    showOrigin();
     (function () {
-      var origin = location.origin;
-      if (/^https?:/.test(origin)) {
-        document.querySelectorAll('.origin').forEach(function (n) { n.textContent = origin; });
-      }
       function set(id, text, off) {
         var n = document.getElementById(id);
         n.textContent = text;

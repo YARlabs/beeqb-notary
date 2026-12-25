@@ -8,25 +8,22 @@ import { fileURLToPath } from "node:url";
 
 import {
   buildEvidenceRoot,
-  computeCommitmentId,
-  computePartiesHash,
-  computeTermsHash,
-  ed25519KeyFromSeedHex,
+  decryptSecret,
+  escrowEvidence,
   generateAgentKeys,
-  hashLeaf,
   jcsCanonicalize,
   sealEvidence,
-  signCommitment,
+  sha256Prefixed,
   signDomain,
-  verifyInclusionProof,
   verifyReceipt,
 } from "../src/crypto.mjs";
+import { canonicalTimestamp } from "../src/verify.mjs";
 import { NotaryMcpServer, TOOL_DEFINITIONS } from "../src/server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN_PATH = path.resolve(__dirname, "../bin/notary-mcp.mjs");
 
-test("stdio initialize and tools/list exposes all 7 tools", async () => {
+test("stdio initialize and tools/list exposes all tools", async () => {
   const child = spawn(process.execPath, [BIN_PATH], {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, NOTARY_SERVER_URL: "http://127.0.0.1:8080" },
@@ -51,6 +48,7 @@ test("stdio initialize and tools/list exposes all 7 tools", async () => {
     [
       "notary_prepare_commitment",
       "notary_sign_or_propose",
+      "notary_list",
       "notary_status",
       "notary_receipt",
       "notary_chain",
@@ -95,88 +93,154 @@ test("HPKE sealing, evidence_root, and auto-keygen work without external deps", 
       ),
     );
 
-    // Single-leaf inclusion proof
-    assert.equal(verifyInclusionProof(root, 0, 1, [], root), true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("verifyReceipt enforces trusted witness signatures and quorum", () => {
-  const notaryKeys = generateAgentKeys();
-  const aliceKeys = generateAgentKeys();
-  const w1Keys = generateAgentKeys();
-  const notary = ed25519KeyFromSeedHex(notaryKeys.signing_secret_hex);
-  const alice = ed25519KeyFromSeedHex(aliceKeys.signing_secret_hex);
-  const w1 = ed25519KeyFromSeedHex(w1Keys.signing_secret_hex);
-
-  const now = "2026-12-19T08:00:00.123456Z";
-  const terms = { deal: "witness" };
-  const salt = Buffer.alloc(16, 7);
-  const commitment = {
-    version: 1,
-    kind: "unilateral",
-    terms_hash: computeTermsHash(salt, terms),
-    storage_mode: "public",
-    parties: [{ key_id: alice.keyId, role: "issuer", must_sign: true }],
-    prev: null,
-  };
-  const cid = computeCommitmentId(commitment);
-  const pHash = computePartiesHash(commitment.parties);
-  const leafPayload = { entry_type: "commitment_activated", version: 1, commitment_id: cid, timestamp: now };
-  const leafHash = "sha256:" + hashLeaf(Buffer.from(jcsCanonicalize(leafPayload), "utf8")).toString("hex");
-  const cpPayload = {
-    version: 1,
-    notary_id: "notary.test",
-    notary_key_id: notary.keyId,
-    tree_size: 1,
-    root_hash: leafHash,
-    timestamp: now,
-  };
-  const cpJcs = jcsCanonicalize(cpPayload);
-  const cpSig = signDomain(notary.privObj, `NOTARY-v1/checkpoint\0${cpJcs}`);
-  const wSig = signDomain(w1.privObj, `NOTARY-v1/witness\0${cpJcs}\0${now}`);
-
-  const receipt = {
-    commitment_id: cid,
-    leaf_index: 0,
-    leaf_hash: leafHash,
-    leaf_payload: leafPayload,
-    inclusion_proof: [],
-    checkpoint: {
-      ...cpPayload,
-      signature: cpSig,
-      witness_cosignatures: [
-        {
-          witness_id: "w1",
-          witness_key_id: w1.keyId,
-          timestamp: now,
-          signature: wSig,
-        },
-      ],
-    },
-    signatures: [
-      {
-        party_key_id: alice.keyId,
-        signature: signCommitment(alice.privObj, cid, commitment.terms_hash, pHash),
-      },
-    ],
-  };
-  const publicKeys = [{ notary_key_id: notary.keyId, pubkey: notary.keyId }];
-  const witnesses = [{ witness_id: "w1", pubkey: w1.keyId, active: true }];
-
-  const ok = verifyReceipt({ receipt, commitment, publicKeys, witnesses, minWitnesses: 1 });
-  assert.deepEqual(ok.verified_witnesses, ["w1"]);
-
-  // Quorum not met
-  assert.throws(() =>
-    verifyReceipt({ receipt, commitment, publicKeys, witnesses, minWitnesses: 2 }),
+test("an encrypted key file is opened with the passphrase only", () => {
+  const vector = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, "../../../testdata/passphrase.json"), "utf8"),
   );
-
-  // Tampered witness timestamp
-  const badReceipt = structuredClone(receipt);
-  badReceipt.checkpoint.witness_cosignatures[0].timestamp = "2026-12-19T08:00:05.123456Z";
-  assert.throws(() =>
-    verifyReceipt({ receipt: badReceipt, commitment, publicKeys, witnesses, minWitnesses: 1 }),
+  assert.equal(
+    decryptSecret(vector.passphrase, vector.encrypted).toString("hex"),
+    vector.secret_hex,
   );
+  assert.throws(() => decryptSecret("other", vector.encrypted), /wrong passphrase/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-notary-test-"));
+  const keyFile = path.join(tmpDir, "agent.key");
+  try {
+    process.env.NOTARY_KEY_PASSPHRASE_COMMAND = "echo secret";
+    const created = new NotaryMcpServer({ keyFile })._loadOrCreateKey();
+    assert.ok(!fs.readFileSync(keyFile, "utf8").includes("secret_hex"));
+    assert.equal(new NotaryMcpServer({ keyFile })._loadOrCreateKey().keyId, created.keyId);
+    delete process.env.NOTARY_KEY_PASSPHRASE_COMMAND;
+    assert.throws(() => new NotaryMcpServer({ keyFile })._loadOrCreateKey(), /is encrypted/);
+  } finally {
+    delete process.env.NOTARY_KEY_PASSPHRASE_COMMAND;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("escrowed evidence takes three different holders", () => {
+  // That two of them can open it, the Rust tests check with testdata/escrow.json.
+  const holders = [1, 2, 3].map(() => generateAgentKeys());
+  const seal = (list) => escrowEvidence(Buffer.from("{}"), "sha256:00", list);
+  assert.equal(seal(holders).version, 2);
+  assert.throws(() => seal(holders.slice(1)));
+  assert.throws(() => seal([holders[0], holders[1], holders[0]]));
+});
+
+const testdata = (name) => JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../../testdata", name), "utf8"));
+
+test("receipts are judged as in every other language", async () => {
+  for (const { name, accepted, refused, input } of testdata("receipts.json").cases) {
+    const report = verifyReceipt({
+      receipt: input.receipt,
+      commitment: input.commitment,
+      publicKeys: input.public_keys,
+      mandates: input.mandates,
+      allowIncomplete: input.allow_incomplete,
+      disclosure: input.disclosure,
+      termsProof: input.terms_proof,
+      witnesses: input.witnesses,
+      minWitnesses: input.min_witnesses,
+    });
+    if (refused) {
+      await assert.rejects(report, (e) => e.message.includes(refused) || assert.fail(`${name}: ${e.message}`), name);
+      continue;
+    }
+    const got = await report.catch((e) => assert.fail(`${name}: ${e.message}`));
+    for (const [field, value] of Object.entries(accepted)) {
+      assert.deepEqual(field === "warnings" ? got.warnings.length : got[field], value, `${name}: ${field}`);
+    }
+    assert.equal(got.disclosure_verified, Boolean(input.disclosure), name);
+    assert.equal(got.terms_verified, Boolean(input.terms_proof), name);
+  }
+});
+
+test("canonical JSON and times are written as in every other language", () => {
+  for (const { input, canonical } of testdata("jcs.json")) {
+    assert.equal(jcsCanonicalize(JSON.parse(input)), canonical);
+  }
+  for (const { input, canonical } of testdata("timestamps.json")) {
+    if (canonical === null) assert.throws(() => canonicalTimestamp(input), /invalid timestamp/, input);
+    else assert.equal(canonicalTimestamp(input), canonical);
+  }
+});
+
+test("evidence roots agree with the Rust library", () => {
+  for (const { bundle, evidence_root } of testdata("evidence.json")) {
+    assert.equal(buildEvidenceRoot(bundle), evidence_root);
+  }
+});
+
+test("the console and the TypeScript SDK carry the same verifier", () => {
+  const read = (file) => fs.readFileSync(path.resolve(__dirname, file), "utf8");
+  for (const copy of ["../../../crates/notary-server/ui/verify.mjs", "../../../sdk/typescript/src/verify.mjs"]) {
+    assert.equal(read(copy), read("../src/verify.mjs"), copy);
+  }
+});
+
+test("notifications get no answer, and a failed tool is a result", async () => {
+  const srv = new NotaryMcpServer({ keyFile: "/nonexistent", serverUrl: "http://127.0.0.1:1" });
+  assert.equal(await srv.handleRequest({ jsonrpc: "2.0", method: "notifications/cancelled" }), null);
+  const resp = await srv.handleRequest({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "notary_verify", arguments: {} },
+  });
+  assert.equal(resp.result.isError, true);
+});
+
+test("live: prepare, sign and verify under a mandate", { skip: !process.env.NOTARY_TEST_SERVER_URL }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "notary-mcp-live-"));
+  const serverUrl = process.env.NOTARY_TEST_SERVER_URL;
+  try {
+    const human = new NotaryMcpServer({ keyFile: path.join(dir, "h.key"), serverUrl });
+    const h = await human._ensureRegistered();
+    const agent = new NotaryMcpServer({ keyFile: path.join(dir, "a.key"), serverUrl, principalKeyId: h.keyId, principalEncPubkey: h.encPubkey });
+    const a = await agent._ensureRegistered();
+    const payload = {
+      version: 1, principal: h.keyId, agent: a.keyId, scope: { kinds: ["purchase"] },
+      limits: { max_amount: { currency: "EUR", value: "400" } }, confirm: { above: { currency: "EUR", value: "150" } },
+      valid_from: "2026-01-01T00:00:00Z", valid_until: "2099-01-01T00:00:00Z",
+    };
+    const mandate_id = sha256Prefixed(jcsCanonicalize(payload));
+    const signature = signDomain(h.privObj, `NOTARY-v1/mandate\0${mandate_id}`);
+    const reg = await human._signedHttp("POST", "/v1/mandates", { ...payload, mandate_id, signature });
+    assert.equal(reg.status, 201, JSON.stringify(reg.data));
+    agent.mandateId = mandate_id;
+
+    const buy = (value) =>
+      agent.callTool("notary_prepare_commitment", {
+        kind: "purchase", terms: { item: "Билет ✈", price: 1.5, n: value }, amount: { currency: "EUR", value },
+        valid_until: "2099-01-01T00:00:00+00:00",
+        parties: [{ key_id: a.keyId, role: "buyer", must_sign: true }],
+      });
+    const cheap = await buy("100");
+    const receipt = await agent.callTool("notary_sign_or_propose", { commitment: cheap.commitment });
+    assert.equal(receipt.event, "activated");
+    const listed = await human._signedHttp("GET", "/v1/mandates");
+    const report = await agent.callTool("notary_verify", {
+      receipt, commitment: cheap.commitment, mandates: listed.data.mandates.map((m) => m.mandate),
+      terms_proof: { terms: { item: "Билет ✈", price: 1.5, n: "100" }, salt: cheap.terms_proof.salt },
+    });
+    assert.equal(report.terms_verified, true);
+    assert.deepEqual(report.warnings, []);
+    const mine = await agent.callTool("notary_list", { status: "active" });
+    assert.deepEqual(mine.commitments.map((c) => c.commitment_id), [cheap.commitment_id]);
+    // The server computes the root of public evidence itself.
+    await agent.callTool("notary_prepare_commitment", {
+      kind: "purchase", storage_mode: "public", terms: { item: "open" }, parties: cheap.commitment.parties,
+      transcript_turns: [{ role: "user", text: "Да" }],
+    });
+
+    const dear = await buy("200");
+    const wait = await agent.callTool("notary_sign_or_propose", { commitment: dear.commitment });
+    assert.equal(wait.action_required, "needs_human");
+    const yacht = await buy("401");
+    await assert.rejects(agent.callTool("notary_sign_or_propose", { commitment: yacht.commitment }), /mandate_exceeded/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

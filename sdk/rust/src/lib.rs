@@ -1,8 +1,11 @@
-use chrono::Utc;
+use std::time::Duration;
+
+use notary_core::Timestamp;
 use notary_core::envelope::{Recipient, seal_evidence};
 use notary_core::keys::{
     SigningKeyPair, sign_commitment, sign_event, sign_http_request, sign_key_revocation,
-    sign_key_rotation, sign_mandate_revocation,
+    sign_key_rotation, sign_key_rotation_acceptance, sign_mandate_acceptance,
+    sign_mandate_revocation,
 };
 use notary_core::merkle::{DisclosureProof, EvidenceBundle};
 use notary_core::types::{
@@ -10,6 +13,7 @@ use notary_core::types::{
     Receipt, SignedBy, SignedMandate, StorageMode, WellKnownNotary, WitnessCosignature,
 };
 use notary_core::{CoreError, VerificationReport, verify, verify_federated_receipt};
+use reqwest::Method;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -56,7 +60,11 @@ impl NotaryClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(120))
+                .build()
+                .expect("an HTTP client"),
         }
     }
 
@@ -97,18 +105,16 @@ impl NotaryClient {
     }
 
     pub async fn healthz(&self) -> Result<Value, SdkError> {
-        self.public_json(reqwest::Method::GET, "/healthz", None, None)
-            .await
+        self.public_json(Method::GET, "/healthz", None, None).await
     }
 
     pub async fn readyz(&self) -> Result<Value, SdkError> {
-        self.public_json(reqwest::Method::GET, "/readyz", None, None)
-            .await
+        self.public_json(Method::GET, "/readyz", None, None).await
     }
 
     pub async fn well_known(&self) -> Result<WellKnownNotary, SdkError> {
         let v = self
-            .public_json(reqwest::Method::GET, "/.well-known/notary", None, None)
+            .public_json(Method::GET, "/.well-known/notary", None, None)
             .await?;
         Ok(serde_json::from_value(v)?)
     }
@@ -147,7 +153,7 @@ impl NotaryClient {
 
     async fn public_json(
         &self,
-        method: reqwest::Method,
+        method: Method,
         path_and_query: &str,
         body: Option<&Value>,
         extra_headers: Option<&[(&str, &str)]>,
@@ -169,7 +175,7 @@ impl NotaryClient {
     async fn signed_json(
         &self,
         key: &SigningKeyPair,
-        method: &str,
+        method: Method,
         path_and_query: &str,
         body: Option<&Value>,
         extra_headers: Option<&[(&str, &str)]>,
@@ -178,16 +184,22 @@ impl NotaryClient {
             Some(v) => serde_json::to_vec(v)?,
             None => Vec::new(),
         };
-        let ts = Utc::now().timestamp().to_string();
+        let ts = Timestamp::now().unix().to_string();
         let nonce = uuid::Uuid::new_v4().to_string();
         let body_hash = hex::encode(Sha256::digest(&body_bytes));
-        let sig = sign_http_request(key, method, path_and_query, &ts, &nonce, &body_hash);
+        let sig = sign_http_request(
+            key,
+            method.as_str(),
+            path_and_query,
+            &ts,
+            &nonce,
+            &body_hash,
+        );
 
         let url = format!("{}{}", self.base_url, path_and_query);
-        let req_method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
         let mut req = self
             .http
-            .request(req_method, &url)
+            .request(method, &url)
             .header("content-type", "application/json")
             .header("x-notary-key", key.key_id())
             .header("x-notary-signature", sig)
@@ -209,10 +221,13 @@ impl NotaryClient {
 
     async fn parse_response(resp: reqwest::Response) -> Result<Value, SdkError> {
         let status = resp.status().as_u16();
-        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        let text = resp.text().await?;
+        let parsed = serde_json::from_str::<Value>(&text);
         if (200..300).contains(&status) {
-            return Ok(val);
+            return Ok(parsed?);
         }
+        // A proxy in front of the server may answer with something other than JSON.
+        let val = parsed.unwrap_or_else(|_| json!({ "error": { "message": text } }));
         let code = val
             .pointer("/error/code")
             .and_then(|v| v.as_str())
@@ -256,6 +271,8 @@ pub struct KeysApi<'a> {
 }
 
 impl KeysApi<'_> {
+    /// Register a key. The server records every new key as L0, whatever `identity_level` says;
+    /// a higher level takes [`attest`](Self::attest) by an identity provider.
     pub async fn register(
         &self,
         key: &SigningKeyPair,
@@ -269,7 +286,7 @@ impl KeysApi<'_> {
             "identity_level": identity_level,
         });
         self.client
-            .signed_json(key, "POST", "/v1/keys", Some(&body), None)
+            .signed_json(key, Method::POST, "/v1/keys", Some(&body), None)
             .await
     }
 
@@ -285,10 +302,15 @@ impl KeysApi<'_> {
             "new_pubkey": new_key.key_id(),
             "new_enc_pubkey": new_enc_pubkey,
             "signature": sig,
+            "new_key_signature": sign_key_rotation_acceptance(
+                new_key,
+                &old_key.key_id(),
+                &new_key.key_id(),
+            ),
         });
         let path = format!("/v1/keys/{}/rotate", old_key.key_id());
         self.client
-            .signed_json(old_key, "POST", &path, Some(&body), None)
+            .signed_json(old_key, Method::POST, &path, Some(&body), None)
             .await
     }
 
@@ -297,7 +319,7 @@ impl KeysApi<'_> {
         let body = json!({ "signature": sig });
         let path = format!("/v1/keys/{}/revoke", key.key_id());
         self.client
-            .signed_json(key, "POST", &path, Some(&body), None)
+            .signed_json(key, Method::POST, &path, Some(&body), None)
             .await
     }
 
@@ -318,7 +340,7 @@ impl KeysApi<'_> {
         });
         let path = format!("/v1/keys/{subject_key_id}/attest");
         self.client
-            .signed_json(provider_key, "POST", &path, Some(&body), None)
+            .signed_json(provider_key, Method::POST, &path, Some(&body), None)
             .await
     }
 }
@@ -344,7 +366,7 @@ impl IdentityApi<'_> {
         self.client
             .signed_json(
                 provider_key,
-                "POST",
+                Method::POST,
                 "/v1/identity/providers",
                 Some(&body),
                 hdrs.as_ref().map(|h| h.as_slice()),
@@ -365,13 +387,32 @@ impl MandatesApi<'_> {
     ) -> Result<Value, SdkError> {
         let body = serde_json::to_value(mandate)?;
         self.client
-            .signed_json(principal_key, "POST", "/v1/mandates", Some(&body), None)
+            .signed_json(
+                principal_key,
+                Method::POST,
+                "/v1/mandates",
+                Some(&body),
+                None,
+            )
             .await
     }
 
     pub async fn list(&self, key: &SigningKeyPair) -> Result<Value, SdkError> {
         self.client
-            .signed_json(key, "GET", "/v1/mandates", None, None)
+            .signed_json(key, Method::GET, "/v1/mandates", None, None)
+            .await
+    }
+
+    /// Agree, as the agent, to act under a mandate. It has no effect before that.
+    pub async fn accept(
+        &self,
+        agent_key: &SigningKeyPair,
+        mandate_id: &str,
+    ) -> Result<Value, SdkError> {
+        let body = json!({ "signature": sign_mandate_acceptance(agent_key, mandate_id) });
+        let path = format!("/v1/mandates/{mandate_id}/accept");
+        self.client
+            .signed_json(agent_key, Method::POST, &path, Some(&body), None)
             .await
     }
 
@@ -384,7 +425,7 @@ impl MandatesApi<'_> {
         let body = json!({ "signature": sig });
         let path = format!("/v1/mandates/{mandate_id}/revoke");
         self.client
-            .signed_json(principal_key, "POST", &path, Some(&body), None)
+            .signed_json(principal_key, Method::POST, &path, Some(&body), None)
             .await
     }
 }
@@ -396,7 +437,13 @@ pub struct ApprovalsApi<'a> {
 impl ApprovalsApi<'_> {
     pub async fn pending(&self, principal_key: &SigningKeyPair) -> Result<Value, SdkError> {
         self.client
-            .signed_json(principal_key, "GET", "/v1/approvals/pending", None, None)
+            .signed_json(
+                principal_key,
+                Method::GET,
+                "/v1/approvals/pending",
+                None,
+                None,
+            )
             .await
     }
 }
@@ -406,6 +453,8 @@ pub struct CommitmentsApi<'a> {
 }
 
 impl CommitmentsApi<'_> {
+    /// Sign and record a commitment. The limits of a mandate apply to `meta.amount` of the
+    /// commitment; `amount` is optional and must be equal to it.
     pub async fn create(
         &self,
         key: &SigningKeyPair,
@@ -430,7 +479,7 @@ impl CommitmentsApi<'_> {
             .client
             .signed_json(
                 key,
-                "POST",
+                Method::POST,
                 "/v1/commitments",
                 Some(&body),
                 hdrs.as_ref().map(|h| h.as_slice()),
@@ -439,9 +488,36 @@ impl CommitmentsApi<'_> {
         Ok(serde_json::from_value(val)?)
     }
 
+    /// Commitments of this key, newest first. `next` in the answer is `before` of the next page.
+    pub async fn list(
+        &self,
+        key: &SigningKeyPair,
+        status: Option<&str>,
+        before: Option<i64>,
+        limit: Option<u32>,
+    ) -> Result<Value, SdkError> {
+        let query: Vec<String> = [
+            status.map(|v| format!("status={v}")),
+            before.map(|v| format!("before={v}")),
+            limit.map(|v| format!("limit={v}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let path = match query.join("&") {
+            q if q.is_empty() => "/v1/commitments".to_string(),
+            q => format!("/v1/commitments?{q}"),
+        };
+        self.client
+            .signed_json(key, Method::GET, &path, None, None)
+            .await
+    }
+
     pub async fn get(&self, key: &SigningKeyPair, commitment_id: &str) -> Result<Value, SdkError> {
         let path = format!("/v1/commitments/{commitment_id}");
-        self.client.signed_json(key, "GET", &path, None, None).await
+        self.client
+            .signed_json(key, Method::GET, &path, None, None)
+            .await
     }
 
     pub async fn chain(
@@ -450,7 +526,9 @@ impl CommitmentsApi<'_> {
         commitment_id: &str,
     ) -> Result<Value, SdkError> {
         let path = format!("/v1/commitments/{commitment_id}/chain");
-        self.client.signed_json(key, "GET", &path, None, None).await
+        self.client
+            .signed_json(key, Method::GET, &path, None, None)
+            .await
     }
 
     pub async fn sign(
@@ -473,7 +551,7 @@ impl CommitmentsApi<'_> {
         let path = format!("/v1/commitments/{cid}/signatures");
         let val = self
             .client
-            .signed_json(key, "POST", &path, Some(&body), None)
+            .signed_json(key, Method::POST, &path, Some(&body), None)
             .await?;
         Ok(serde_json::from_value(val)?)
     }
@@ -499,7 +577,7 @@ impl CommitmentsApi<'_> {
         let path = format!("/v1/commitments/{commitment_id}/events");
         let val = self
             .client
-            .signed_json(key, "POST", &path, Some(&body), None)
+            .signed_json(key, Method::POST, &path, Some(&body), None)
             .await?;
         Ok(serde_json::from_value(val)?)
     }
@@ -512,7 +590,7 @@ impl CommitmentsApi<'_> {
         let path = format!("/v1/commitments/{commitment_id}/verify-disclosure");
         let body = serde_json::to_value(proof)?;
         self.client
-            .public_json(reqwest::Method::POST, &path, Some(&body), None)
+            .public_json(Method::POST, &path, Some(&body), None)
             .await
     }
 
@@ -524,7 +602,7 @@ impl CommitmentsApi<'_> {
     ) -> Result<Value, SdkError> {
         let path = format!("/v1/commitments/{commitment_id}/webhooks");
         self.client
-            .signed_json(key, "POST", &path, Some(&json!({ "url": url })), None)
+            .signed_json(key, Method::POST, &path, Some(&json!({ "url": url })), None)
             .await
     }
 
@@ -534,7 +612,9 @@ impl CommitmentsApi<'_> {
         commitment_id: &str,
     ) -> Result<Value, SdkError> {
         let path = format!("/v1/commitments/{commitment_id}/webhooks");
-        self.client.signed_json(key, "GET", &path, None, None).await
+        self.client
+            .signed_json(key, Method::GET, &path, None, None)
+            .await
     }
 }
 
@@ -551,7 +631,7 @@ impl ReceiptsApi<'_> {
         let path = format!("/v1/commitments/{commitment_id}/receipt");
         let val = self
             .client
-            .signed_json(key, "GET", &path, None, None)
+            .signed_json(key, Method::GET, &path, None, None)
             .await?;
         Ok(serde_json::from_value(val)?)
     }
@@ -584,14 +664,16 @@ impl EvidenceApi<'_> {
         });
         let path = format!("/v1/evidence/{evidence_root}");
         self.client
-            .signed_json(key, "PUT", &path, Some(&body), None)
+            .signed_json(key, Method::PUT, &path, Some(&body), None)
             .await?;
         Ok(evidence_root)
     }
 
     pub async fn get(&self, key: &SigningKeyPair, evidence_root: &str) -> Result<Value, SdkError> {
         let path = format!("/v1/evidence/{evidence_root}");
-        self.client.signed_json(key, "GET", &path, None, None).await
+        self.client
+            .signed_json(key, Method::GET, &path, None, None)
+            .await
     }
 }
 
@@ -603,7 +685,7 @@ impl LogApi<'_> {
     pub async fn checkpoint(&self) -> Result<Checkpoint, SdkError> {
         let val = self
             .client
-            .public_json(reqwest::Method::GET, "/v1/log/checkpoint", None, None)
+            .public_json(Method::GET, "/v1/log/checkpoint", None, None)
             .await?;
         Ok(serde_json::from_value(val)?)
     }
@@ -626,7 +708,7 @@ impl LogApi<'_> {
 
     pub async fn list_witnesses(&self) -> Result<Value, SdkError> {
         self.client
-            .public_json(reqwest::Method::GET, "/v1/log/witnesses", None, None)
+            .public_json(Method::GET, "/v1/log/witnesses", None, None)
             .await
     }
 
@@ -645,7 +727,7 @@ impl LogApi<'_> {
         let hdrs = admin_token.map(|t| [("x-notary-admin-token", t)]);
         self.client
             .public_json(
-                reqwest::Method::POST,
+                Method::POST,
                 "/v1/log/witnesses",
                 Some(&body),
                 hdrs.as_ref().map(|h| h.as_slice()),
@@ -662,7 +744,7 @@ impl LogApi<'_> {
         let hdrs = admin_token.map(|t| [("x-notary-admin-token", t)]);
         self.client
             .public_json(
-                reqwest::Method::DELETE,
+                Method::DELETE,
                 &path,
                 None,
                 hdrs.as_ref().map(|h| h.as_slice()),
@@ -680,36 +762,33 @@ impl LogApi<'_> {
             None => format!("/v1/log/proof/inclusion?leaf={leaf}"),
         };
         self.client
-            .public_json(reqwest::Method::GET, &path, None, None)
+            .public_json(Method::GET, &path, None, None)
             .await
     }
 
     pub async fn consistency_proof(&self, from: u64, to: u64) -> Result<Value, SdkError> {
         let path = format!("/v1/log/proof/consistency?from={from}&to={to}");
         self.client
-            .public_json(reqwest::Method::GET, &path, None, None)
+            .public_json(Method::GET, &path, None, None)
             .await
     }
 
+    /// One page of the log. `next` in the answer is where the following page starts; it is
+    /// missing on the last one.
     pub async fn entries(&self, from: u64, to: Option<u64>) -> Result<Value, SdkError> {
         let path = match to {
             Some(t) => format!("/v1/log/entries?from={from}&to={t}"),
             None => format!("/v1/log/entries?from={from}"),
         };
         self.client
-            .public_json(reqwest::Method::GET, &path, None, None)
+            .public_json(Method::GET, &path, None, None)
             .await
     }
 
     pub async fn witness(&self, payload: &Value) -> Result<Checkpoint, SdkError> {
         let val = self
             .client
-            .public_json(
-                reqwest::Method::POST,
-                "/v1/log/witness",
-                Some(payload),
-                None,
-            )
+            .public_json(Method::POST, "/v1/log/witness", Some(payload), None)
             .await?;
         Ok(serde_json::from_value(val)?)
     }
@@ -722,7 +801,7 @@ pub struct FederationApi<'a> {
 impl FederationApi<'_> {
     pub async fn list_peers(&self) -> Result<Value, SdkError> {
         self.client
-            .public_json(reqwest::Method::GET, "/v1/federation/peers", None, None)
+            .public_json(Method::GET, "/v1/federation/peers", None, None)
             .await
     }
 
@@ -739,7 +818,7 @@ impl FederationApi<'_> {
         let hdrs = admin_token.map(|t| [("x-notary-admin-token", t)]);
         self.client
             .public_json(
-                reqwest::Method::POST,
+                Method::POST,
                 "/v1/federation/peers",
                 Some(&body),
                 hdrs.as_ref().map(|h| h.as_slice()),
@@ -758,12 +837,7 @@ impl FederationApi<'_> {
         });
         let val = self
             .client
-            .public_json(
-                reqwest::Method::POST,
-                "/v1/federation/cosign",
-                Some(&body),
-                None,
-            )
+            .public_json(Method::POST, "/v1/federation/cosign", Some(&body), None)
             .await?;
         Ok(serde_json::from_value(val)?)
     }
@@ -782,7 +856,7 @@ impl FederationApi<'_> {
         let val = self
             .client
             .public_json(
-                reqwest::Method::POST,
+                Method::POST,
                 "/v1/federation/verify-receipt",
                 Some(&body),
                 None,

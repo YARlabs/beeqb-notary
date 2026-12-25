@@ -7,5 +7,6 @@ beeqb.com {
         Referrer-Policy "strict-origin-when-cross-origin"
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
     }
+    # The server needs NOTARY_TRUST_PROXY=true to see the addresses of clients.
     reverse_proxy 127.0.0.1:8080
 }

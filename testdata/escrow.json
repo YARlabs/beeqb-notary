@@ -1,0 +1,48 @@
+{
+  "comment": "Written by mcp/notary-mcp. Any two holders open the envelope.",
+  "plaintext": "{\"terms\":{\"price\":\"100 EUR\"},\"salt\":\"00000000000000000000000000000000\"}",
+  "holders": [
+    {
+      "key_id": "ed25519:UPdqcSvPBAP42biXJfPUinWAuRl0ilJtmKoqtow3H30",
+      "enc_pubkey": "x25519:-_UHorasXpmNvrhsDiWicAbMPVHHzYAiMvspUSBIWTw",
+      "enc_secret_hex": "b86aaae0cab315e7de532fc8afb56b0bcde41febc4aa034f375779b48a778a4e"
+    },
+    {
+      "key_id": "ed25519:aXIJle8UnDTNCgwpT3CAJywWav3Bx1EQEQK-pKRMy8E",
+      "enc_pubkey": "x25519:xkziRm2KewYbJfxNsmXbek3NHhV4yS2PuxNrY0BHN2o",
+      "enc_secret_hex": "50e075bf0e9680ce2de4158e08a8604dcefc690017a3377b1ef11f1195564b76"
+    },
+    {
+      "key_id": "ed25519:Z7i5xbX6SwaSiL4fw9JSEgxJ4PgwLCX-arBiu-PCKaQ",
+      "enc_pubkey": "x25519:1ZLl6kZDAVJubveL_qoFurE_dMgAJbGrv0pod7qFCy4",
+      "enc_secret_hex": "40a56c0650650b7deb7e8eaf8a4ad2c8de5364c5869fe71879dcbf22dcaca54e"
+    }
+  ],
+  "envelope": {
+    "version": 2,
+    "cipher": "chacha20poly1305+shamir-2-of-3+hpke-x25519",
+    "evidence_root": "sha256:ad52da4ea3b2a2ea5873d817da6a0777817baba206edf26140bda5828d558486",
+    "nonce_b64": "QGAnbrjPbOO84D24",
+    "ciphertext_b64": "cuHZv97Y3tes16P3OwBgzW6BEu+TYaRcaka1tnOptBxdsJLbCD9/MZnai0efOtsEPSZ2hoYGWblzdpMsVfS0CZKVTyQfhNHNy+FprlQlHLj9EbyCwhYi",
+    "wrapped_ceks": [
+      {
+        "recipient_key_id": "ed25519:UPdqcSvPBAP42biXJfPUinWAuRl0ilJtmKoqtow3H30",
+        "recipient_enc_pubkey": "x25519:-_UHorasXpmNvrhsDiWicAbMPVHHzYAiMvspUSBIWTw",
+        "encapped_key_b64": "SFvXD0uAZLM+aGCln+xwaXRO5y+EiuF6C/ZFWHqI6VE=",
+        "wrapped_cek_b64": "fnVcNTIVzbGTsKGGqLhfDP4FVzjNJEd2E82xi6U9GHw6WXUL1RnuxvStJ6IBMxAgSA=="
+      },
+      {
+        "recipient_key_id": "ed25519:aXIJle8UnDTNCgwpT3CAJywWav3Bx1EQEQK-pKRMy8E",
+        "recipient_enc_pubkey": "x25519:xkziRm2KewYbJfxNsmXbek3NHhV4yS2PuxNrY0BHN2o",
+        "encapped_key_b64": "pgGiKLyDxgDKRw8c/4oB7Fip2mx6buHQu50YtQBCCVM=",
+        "wrapped_cek_b64": "TQr48NwqSi4J4GjIytAg877IebAnV3T+b2nEkQ33Av20HddxbZtE6dq9QtCAEIyaPQ=="
+      },
+      {
+        "recipient_key_id": "ed25519:Z7i5xbX6SwaSiL4fw9JSEgxJ4PgwLCX-arBiu-PCKaQ",
+        "recipient_enc_pubkey": "x25519:1ZLl6kZDAVJubveL_qoFurE_dMgAJbGrv0pod7qFCy4",
+        "encapped_key_b64": "aDJAeMW7WLKtODfIfPptYdtBfadtTutVmy2kY8fWqEM=",
+        "wrapped_cek_b64": "zlD2qGG08DU4zlGKW6L1jpwv3lW96DYRUmJSrZCmth+backRX2J5JH9PbBIQjRDl4Q=="
+      }
+    ]
+  }
+}

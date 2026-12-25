@@ -2,10 +2,12 @@ use std::time::Duration;
 
 use anyhow::bail;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use chrono::Utc;
+use notary_core::Timestamp;
 use notary_core::jcs::parse_sha256_prefixed;
 use notary_core::types::TimestampAnchor;
 use sqlx::PgPool;
+
+use crate::outbound::read_body;
 
 /// Build a DER-encoded RFC 3161 `TimeStampReq` for a 32-byte SHA-256 `root_hash`.
 ///
@@ -50,8 +52,10 @@ pub fn build_rfc3161_timestamp_req(root_hash_bytes: &[u8; 32]) -> Vec<u8> {
     req
 }
 
-/// Validate a DER-encoded RFC 3161 `TimeStampResp` (checks outer SEQUENCE and PKIStatus 0 or 1).
-pub fn validate_rfc3161_resp(der: &[u8]) -> Result<(), anyhow::Error> {
+/// Validate a DER-encoded RFC 3161 `TimeStampResp`: PKIStatus is 0 or 1 and the token is about
+/// `root_hash`. The signature of the authority is not checked here; verify the token with its
+/// certificate, e.g. `openssl ts -verify`.
+pub fn validate_rfc3161_resp(der: &[u8], root_hash: &[u8; 32]) -> Result<(), anyhow::Error> {
     if der.len() < 9 || der[0] != 0x30 {
         bail!("invalid TimeStampResp: missing outer DER SEQUENCE");
     }
@@ -73,6 +77,11 @@ pub fn validate_rfc3161_resp(der: &[u8]) -> Result<(), anyhow::Error> {
     if pki_status != 0 && pki_status != 1 {
         bail!("RFC 3161 TSA rejected request with PKIStatus={pki_status}");
     }
+    // MessageImprint.hashedMessage: OCTET STRING of 32 bytes.
+    let imprint = [&[0x04, 0x20], root_hash.as_slice()].concat();
+    if !der.windows(imprint.len()).any(|w| w == imprint) {
+        bail!("the timestamp token is not about this checkpoint");
+    }
     Ok(())
 }
 
@@ -92,87 +101,44 @@ fn skip_tag_and_len(der: &[u8], pos: usize) -> Result<usize, anyhow::Error> {
     }
 }
 
-/// Spawns an asynchronous background worker that periodically anchors the latest
-/// `checkpoint.root_hash` to an external RFC 3161 TSA (if `NOTARY_TSA_URL` is configured)
-/// without blocking receipt issuance.
-pub fn spawn_tsa_worker(pool: PgPool, tsa_url: Option<String>) {
-    let Some(url) = tsa_url else {
-        return;
-    };
-
-    tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_default();
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
-
-        loop {
-            interval.tick().await;
-            if let Err(e) = anchor_latest_with_client(&pool, &client, &url).await {
-                tracing::warn!(error = %e, "RFC 3161 TSA anchoring attempt failed");
-            }
-        }
-    });
-}
-
+/// Timestamp the latest checkpoint at an external RFC 3161 TSA. Returns false if there is
+/// nothing to do.
 pub async fn anchor_latest_once(pool: &PgPool, tsa_url: &str) -> Result<bool, anyhow::Error> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
-    anchor_latest_with_client(pool, &client, tsa_url).await
-}
-
-async fn anchor_latest_with_client(
-    pool: &PgPool,
-    client: &reqwest::Client,
-    tsa_url: &str,
-) -> Result<bool, anyhow::Error> {
-    let row: Option<(i64, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT tree_size, root_hash, anchors_json FROM checkpoints ORDER BY tree_size DESC LIMIT 1",
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT tree_size, root_hash FROM checkpoints
+         WHERE tree_size = (SELECT MAX(tree_size) FROM checkpoints)
+           AND NOT anchors_json @> '[{\"kind\": \"rfc3161\"}]'::jsonb",
     )
     .fetch_optional(pool)
     .await?;
-
-    let Some((tree_size, root_hash, anchors_json)) = row else {
+    let Some((tree_size, root_hash)) = row else {
         return Ok(false);
     };
-
-    let existing: Vec<TimestampAnchor> = serde_json::from_value(anchors_json).unwrap_or_default();
-    if existing.iter().any(|a| a.kind == "rfc3161") {
-        return Ok(false);
-    }
-
     let root_bytes = parse_sha256_prefixed(&root_hash)?;
-    let der_req = build_rfc3161_timestamp_req(&root_bytes);
-
-    let resp = client
+    let resp = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?
         .post(tsa_url)
         .header("content-type", "application/timestamp-query")
-        .body(der_req)
+        .body(build_rfc3161_timestamp_req(&root_bytes))
         .send()
         .await?;
-    if !resp.status().is_success() {
-        return Ok(false);
-    }
-    let token_bytes = resp.bytes().await?;
-    validate_rfc3161_resp(&token_bytes)?;
+    let token = read_body(resp, 64 * 1024)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    validate_rfc3161_resp(&token, &root_bytes)?;
 
     let anchor = TimestampAnchor {
         kind: "rfc3161".to_string(),
         authority: tsa_url.to_string(),
-        anchored_at: Utc::now(),
-        token_b64: B64.encode(&token_bytes),
+        anchored_at: Timestamp::now(),
+        token_b64: B64.encode(&token),
     };
-
-    let mut updated = existing;
-    updated.push(anchor);
-    sqlx::query("UPDATE checkpoints SET anchors_json = $1 WHERE tree_size = $2")
-        .bind(serde_json::to_value(updated)?)
+    sqlx::query("UPDATE checkpoints SET anchors_json = anchors_json || $1 WHERE tree_size = $2")
+        .bind(serde_json::to_value([anchor])?)
         .bind(tree_size)
         .execute(pool)
         .await?;
-
     Ok(true)
 }
 
@@ -190,11 +156,15 @@ mod tests {
         assert!(req.windows(32).any(|w| w == hash));
 
         // Minimal valid DER TimeStampResp with PKIStatus = 0 (granted)
-        let valid_resp = vec![0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00, 0x00, 0x00];
-        validate_rfc3161_resp(&valid_resp).unwrap();
+        let mut valid_resp = vec![0x30, 0x27, 0x30, 0x03, 0x02, 0x01, 0x00, 0x04, 0x20];
+        valid_resp.extend_from_slice(&hash);
+        validate_rfc3161_resp(&valid_resp, &hash).unwrap();
+
+        // A token for another hash proves nothing about this checkpoint
+        assert!(validate_rfc3161_resp(&valid_resp, &[0x43u8; 32]).is_err());
 
         // PKIStatus = 2 (rejection) must fail
         let rejected_resp = vec![0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x02, 0x00, 0x00];
-        assert!(validate_rfc3161_resp(&rejected_resp).is_err());
+        assert!(validate_rfc3161_resp(&rejected_resp, &hash).is_err());
     }
 }

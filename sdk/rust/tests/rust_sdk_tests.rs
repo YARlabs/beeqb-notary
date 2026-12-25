@@ -1,4 +1,4 @@
-use chrono::{Duration, Utc};
+use notary_core::Timestamp;
 use notary_core::envelope::{Recipient, open_evidence};
 use notary_core::jcs::compute_terms_hash;
 use notary_core::keys::{EncryptionKeyPair, SigningKeyPair, sign_mandate};
@@ -10,50 +10,21 @@ use notary_core::types::{
 };
 use notary_sdk::{NotaryClient, SdkError};
 use notary_server::api::build_app;
-use notary_server::config::ServerConfig;
 use notary_server::init_state;
 use rust_decimal::Decimal;
 use serde_json::json;
-use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
 use tempfile::TempDir;
 
-const ADMIN_DB_URL: &str = "postgres://notary:notary@127.0.0.1:5433/notary";
+#[path = "../../../crates/notary-server/tests/support/mod.rs"]
+mod support;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rust_sdk_full_e2e_flow_against_live_server() {
-    let db_name = format!("notary_rust_sdk_{}", uuid::Uuid::new_v4().simple());
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(ADMIN_DB_URL)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {db_name}"))
-        .execute(&admin_pool)
-        .await
-        .unwrap();
+    let db = support::TestDb::new().await;
 
     let temp_dir = TempDir::new().unwrap();
-    let config = ServerConfig {
-        notary_id: "notary.rustsdk.test".into(),
-        bind_addr: "127.0.0.1:0".into(),
-        database_url: format!("postgres://notary:notary@127.0.0.1:5433/{db_name}"),
-        log_dir: temp_dir.path().join("log"),
-        evidence_dir: temp_dir.path().join("evidence"),
-        evidence_s3_uri: None,
-        kms_key_id: None,
-        kms_endpoint: None,
-        kms_pubkey: None,
-        dev_signing_key: None,
-        admin_token: None,
-        cleanup_interval_sec: 300,
-        checkpoint_interval_ms: 1000,
-        default_storage_mode: StorageMode::Sealed,
-        max_clock_skew_sec: 120,
-        tsa_url: None,
-        rate_limit_per_min: 1000,
-        webhook_allow_private: false,
-        federation_sync_interval_sec: 0,
-    };
+    let config = db.config("notary.rustsdk.test", temp_dir.path());
     let state = init_state(config).await.unwrap();
     let app = build_app(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -91,7 +62,7 @@ async fn rust_sdk_full_e2e_flow_against_live_server() {
         .await
         .unwrap();
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let m_payload = MandatePayload {
         version: PROTOCOL_VERSION,
         principal: principal.key_id(),
@@ -113,20 +84,22 @@ async fn rust_sdk_full_e2e_flow_against_live_server() {
                 value: Decimal::new(100, 0),
             }),
         },
-        valid_from: now - Duration::hours(1),
-        valid_until: now + Duration::days(1),
+        valid_from: now - Duration::from_hours(1),
+        valid_until: now + Duration::from_hours(24),
     };
     let mid = m_payload.mandate_id().unwrap();
     let mandate = SignedMandate {
         mandate_id: mid.clone(),
         payload: m_payload,
         signature: sign_mandate(&principal, &mid),
+        agent_signature: None,
     };
     client
         .mandates()
         .create(&principal, &mandate)
         .await
         .unwrap();
+    client.mandates().accept(&agent, &mid).await.unwrap();
     assert_eq!(
         client.mandates().list(&principal).await.unwrap()["mandates"]
             .as_array()
@@ -186,7 +159,7 @@ async fn rust_sdk_full_e2e_flow_against_live_server() {
         quorum: None,
         prev: None,
         valid_until: None,
-        meta: None,
+        meta: Some(json!({ "amount": { "currency": "EUR", "value": "250" } })),
     };
     let cid = commitment.commitment_id().unwrap();
     let err = client
@@ -225,6 +198,9 @@ async fn rust_sdk_full_e2e_flow_against_live_server() {
     assert_eq!(ev_receipt.event, "fulfilled");
 
     let fetched_rec = client.receipts().get(&principal, &cid).await.unwrap();
+    let listed = client.mandates().list(&principal).await.unwrap();
+    let mandate: SignedMandate =
+        serde_json::from_value(listed["mandates"][0]["mandate"].clone()).unwrap();
     let report = client
         .verify(&fetched_rec, &commitment, &wk.public_keys, &[mandate], None)
         .unwrap();
@@ -247,13 +223,17 @@ async fn rust_sdk_full_e2e_flow_against_live_server() {
         cp.payload.tree_size
     );
 
-    state.pool.close().await;
-    let _ = sqlx::query(&format!(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}'"
-    ))
-    .execute(&admin_pool)
-    .await;
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name}"))
-        .execute(&admin_pool)
-        .await;
+    // 6. A key changes hands with the consent of both keys.
+    let next = SigningKeyPair::generate();
+    client.keys().rotate(&principal, &next, None).await.unwrap();
+
+    // 7. Something that is not a notary gives an error, not an empty success.
+    let page = axum::Router::new().route("/healthz", axum::routing::get(|| async { "<html>" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, page).await });
+    let other = NotaryClient::new(format!("http://{addr}"));
+    assert!(matches!(other.healthz().await, Err(SdkError::Json(_))));
+
+    drop(db);
 }

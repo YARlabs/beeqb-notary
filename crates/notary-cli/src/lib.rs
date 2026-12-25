@@ -1,5 +1,4 @@
 pub mod client;
-pub mod keystore;
 
 use std::fs;
 use std::path::Path;
@@ -9,7 +8,25 @@ use notary_core::merkle::DisclosureProof;
 use notary_core::types::{
     CommitmentPayload, NotaryPublicKeyInfo, Receipt, SignedMandate, TrustedWitness, WellKnownNotary,
 };
-use notary_core::{VerificationReport, WitnessPolicy, verify_with_witnesses};
+use notary_core::{VerificationReport, VerifyOptions, WitnessPolicy, verify_with_options};
+use serde_json::Value;
+
+/// A mandate, a list of them, or what `notary mandates list` printed.
+fn parse_mandates(mut val: Value) -> Result<Vec<SignedMandate>> {
+    if let Some(list) = val.get_mut("mandates") {
+        val = list.take();
+    }
+    let list = match val {
+        Value::Array(list) => list,
+        one => vec![one],
+    };
+    list.into_iter()
+        .map(|mut item| {
+            let mandate = item.get_mut("mandate").map(Value::take).unwrap_or(item);
+            Ok(serde_json::from_value(mandate)?)
+        })
+        .collect()
+}
 
 /// Offline verification helper used by `notary verify`.
 pub fn verify_files(
@@ -27,9 +44,11 @@ pub fn verify_files(
         disclosure_path,
         None,
         0,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Offline verification helper with optional trusted witness allowlist and quorum count.
 pub fn verify_files_with_witnesses(
     receipt_path: &Path,
@@ -39,6 +58,7 @@ pub fn verify_files_with_witnesses(
     disclosure_path: Option<&Path>,
     witnesses_path: Option<&Path>,
     min_witnesses: usize,
+    allow_incomplete: bool,
 ) -> Result<VerificationReport> {
     let receipt: Receipt = serde_json::from_str(
         &fs::read_to_string(receipt_path)
@@ -68,7 +88,7 @@ pub fn verify_files_with_witnesses(
     };
 
     let mandates: Vec<SignedMandate> = if let Some(p) = mandates_path {
-        serde_json::from_str(&fs::read_to_string(p)?)?
+        parse_mandates(serde_json::from_str(&fs::read_to_string(p)?)?)?
     } else {
         Vec::new()
     };
@@ -96,13 +116,16 @@ pub fn verify_files_with_witnesses(
         min_witnesses,
     });
 
-    let report = verify_with_witnesses(
+    let report = verify_with_options(
         &receipt,
         &commitment,
         &notary_pubkeys,
         &mandates,
         disclosure.as_ref(),
-        policy.as_ref(),
+        &VerifyOptions {
+            witness_policy: policy,
+            allow_incomplete,
+        },
     )?;
     Ok(report)
 }

@@ -1,8 +1,33 @@
-use anyhow::{Result, bail};
-use chrono::Utc;
+use std::time::Duration;
+
+use anyhow::Result;
+use notary_core::Timestamp;
 use notary_core::keys::{SigningKeyPair, sign_http_request};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+/// The server answered, but not with success.
+#[derive(Debug, thiserror::Error)]
+#[error("HTTP {status}: {body}")]
+pub struct HttpError {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Whether trying again later can help: the server was not reachable, busy or restarting.
+pub fn is_temporary(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some()
+        || e.downcast_ref::<HttpError>()
+            .is_some_and(|h| h.status >= 500 || h.status == 429)
+}
+
+/// A proxy in front of the server may answer with something other than JSON: keep it as text.
+async fn read_response(resp: reqwest::Response) -> Result<(u16, Value)> {
+    let status = resp.status().as_u16();
+    let text = resp.text().await?;
+    let val = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    Ok((status, val))
+}
 
 #[derive(Clone)]
 pub struct NotaryHttpClient {
@@ -14,7 +39,11 @@ impl NotaryHttpClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(120))
+                .build()
+                .expect("an HTTP client"),
         }
     }
 
@@ -29,7 +58,7 @@ impl NotaryHttpClient {
             Some(v) => serde_json::to_vec(v)?,
             None => Vec::new(),
         };
-        let ts = Utc::now().timestamp().to_string();
+        let ts = Timestamp::now().unix().to_string();
         let nonce = uuid::Uuid::new_v4().to_string();
         let body_hash = hex::encode(Sha256::digest(&body_bytes));
         let sig = sign_http_request(key, method, path_and_query, &ts, &nonce, &body_hash);
@@ -50,17 +79,13 @@ impl NotaryHttpClient {
         }
 
         let resp = req.send().await?;
-        let status = resp.status().as_u16();
-        let val: Value = resp.json().await.unwrap_or(Value::Null);
-        Ok((status, val))
+        read_response(resp).await
     }
 
     pub async fn unsigned_get(&self, path_and_query: &str) -> Result<(u16, Value)> {
         let url = format!("{}{}", self.base_url, path_and_query);
         let resp = self.http.get(&url).send().await?;
-        let status = resp.status().as_u16();
-        let val: Value = resp.json().await.unwrap_or(Value::Null);
-        Ok((status, val))
+        read_response(resp).await
     }
 
     pub async fn unsigned_post_json(
@@ -70,9 +95,7 @@ impl NotaryHttpClient {
     ) -> Result<(u16, Value)> {
         let url = format!("{}{}", self.base_url, path_and_query);
         let resp = self.http.post(&url).json(body).send().await?;
-        let status = resp.status().as_u16();
-        let val: Value = resp.json().await.unwrap_or(Value::Null);
-        Ok((status, val))
+        read_response(resp).await
     }
 
     pub async fn admin_json(
@@ -92,16 +115,18 @@ impl NotaryHttpClient {
             req = req.json(b);
         }
         let resp = req.send().await?;
-        let status = resp.status().as_u16();
-        let val: Value = resp.json().await.unwrap_or(Value::Null);
-        Ok((status, val))
+        read_response(resp).await
     }
 
     pub fn ensure_ok(status: u16, val: &Value) -> Result<()> {
         if (200..300).contains(&status) {
             Ok(())
         } else {
-            bail!("HTTP {status}: {}", serde_json::to_string_pretty(val)?);
+            Err(HttpError {
+                status,
+                body: serde_json::to_string_pretty(val)?,
+            }
+            .into())
         }
     }
 }

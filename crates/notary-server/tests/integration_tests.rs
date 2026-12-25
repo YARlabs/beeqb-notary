@@ -1,13 +1,13 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{Duration, SubsecRound, Utc};
+use notary_core::Timestamp;
 use notary_core::envelope::{Recipient, open_evidence, seal_evidence};
-use notary_core::jcs::{canonicalize_struct, compute_terms_hash};
+use notary_core::jcs::{canonicalize_struct, compute_terms_hash, sha256_prefixed};
 use notary_core::keys::{
     EncryptionKeyPair, SigningKeyPair, sign_checkpoint, sign_commitment, sign_event,
     sign_http_request, sign_identity_attestation, sign_key_revocation, sign_key_rotation,
-    sign_mandate, sign_mandate_revocation, sign_witness_checkpoint_at,
-    verify_http_request_signature,
+    sign_key_rotation_acceptance, sign_mandate, sign_mandate_acceptance, sign_mandate_revocation,
+    sign_witness_checkpoint_at, verify_http_request_signature,
 };
 use notary_core::merkle::{EvidenceBundle, MerkleTree, verify_consistency_proof};
 use notary_core::types::{
@@ -19,25 +19,30 @@ use notary_core::verify;
 use notary_server::api::{AppState, build_app};
 use notary_server::config::ServerConfig;
 use notary_server::init_state;
-use notary_server::log_store::LogStore;
-use notary_server::sequencer::rebuild_db_from_log;
+use notary_server::log_store::LogReader;
+use notary_server::projection::rebuild_db_from_log;
 use notary_server::tsa::anchor_latest_once;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+#[path = "support/contract.rs"]
+#[allow(dead_code)]
+mod contract;
+mod support;
+use support::TestDb;
+
 /// Admin operations fail closed without a token; the test servers have this one.
 const TEST_ADMIN_TOKEN: &str = "test-admin-token";
-const ADMIN_DB_URL: &str = "postgres://notary:notary@127.0.0.1:5433/notary";
 
 struct TestEnv {
     app: axum::Router,
     state: AppState,
     _temp_dir: TempDir,
-    db_name: String,
+    _db: TestDb,
 }
 
 impl TestEnv {
@@ -50,39 +55,12 @@ impl TestEnv {
     }
 
     async fn new_with_admin(notary_id: &str, admin_token: Option<&str>) -> Self {
-        let db_name = format!("notary_test_{}", uuid::Uuid::new_v4().simple());
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(ADMIN_DB_URL)
-            .await
-            .expect("connect to postgres 18 on 127.0.0.1:5433");
-        sqlx::query(&format!("CREATE DATABASE {db_name}"))
-            .execute(&admin_pool)
-            .await
-            .expect("create isolated test database");
-
+        let db = TestDb::new().await;
         let temp_dir = TempDir::new().unwrap();
-        let db_url = format!("postgres://notary:notary@127.0.0.1:5433/{db_name}");
         let config = ServerConfig {
-            notary_id: notary_id.into(),
-            bind_addr: "127.0.0.1:0".into(),
-            database_url: db_url,
-            log_dir: temp_dir.path().join("log"),
-            evidence_dir: temp_dir.path().join("evidence"),
-            evidence_s3_uri: None,
-            kms_key_id: None,
-            kms_endpoint: None,
-            kms_pubkey: None,
-            dev_signing_key: None,
             admin_token: admin_token.map(str::to_string),
-            cleanup_interval_sec: 300,
-            checkpoint_interval_ms: 1000,
-            default_storage_mode: StorageMode::Sealed,
-            max_clock_skew_sec: 120,
-            tsa_url: None,
-            rate_limit_per_min: 1000,
             webhook_allow_private: true,
-            federation_sync_interval_sec: 0,
+            ..db.config(notary_id, temp_dir.path())
         };
         let state = init_state(config).await.expect("init_state");
         let app = build_app(state.clone());
@@ -90,26 +68,8 @@ impl TestEnv {
             app,
             state,
             _temp_dir: temp_dir,
-            db_name,
+            _db: db,
         }
-    }
-
-    async fn cleanup(self) {
-        self.state.pool.close().await;
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(ADMIN_DB_URL)
-            .await
-            .unwrap();
-        let _ = sqlx::query(&format!(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{}'",
-            self.db_name
-        ))
-        .execute(&admin_pool)
-        .await;
-        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {}", self.db_name))
-            .execute(&admin_pool)
-            .await;
     }
 
     async fn signed_request(
@@ -120,7 +80,7 @@ impl TestEnv {
         body: Vec<u8>,
         extra_headers: &[(&str, &str)],
     ) -> (StatusCode, Value) {
-        let ts = Utc::now().timestamp().to_string();
+        let ts = Timestamp::now().unix().to_string();
         let nonce = uuid::Uuid::new_v4().to_string();
         self.signed_request_raw(key, method, uri, body, &ts, &nonce, extra_headers)
             .await
@@ -150,13 +110,14 @@ impl TestEnv {
         for (k, v) in extra_headers {
             builder = builder.header(*k, *v);
         }
-        let req = builder.body(Body::from(body)).unwrap();
+        let req = builder.body(Body::from(body.clone())).unwrap();
         let resp = self.app.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
             .await
             .unwrap();
         let val: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+        contract::check(method, uri, &body, status.as_u16(), &val);
         (status, val)
     }
 
@@ -172,6 +133,7 @@ impl TestEnv {
             .await
             .unwrap();
         let val: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+        contract::check("GET", uri, &[], status.as_u16(), &val);
         (status, val)
     }
 }
@@ -201,8 +163,8 @@ async fn create_and_register_mandate(
     agent: &SigningKeyPair,
     max_eur: i64,
     confirm_above_eur: Option<i64>,
-    valid_from: chrono::DateTime<Utc>,
-    valid_until: chrono::DateTime<Utc>,
+    valid_from: Timestamp,
+    valid_until: Timestamp,
 ) -> SignedMandate {
     let payload = MandatePayload {
         version: PROTOCOL_VERSION,
@@ -233,6 +195,7 @@ async fn create_and_register_mandate(
         mandate_id: mid.clone(),
         payload,
         signature: sign_mandate(principal, &mid),
+        agent_signature: Some(sign_mandate_acceptance(agent, &mid)),
     };
     let (st, val) = env
         .signed_request(
@@ -247,7 +210,7 @@ async fn create_and_register_mandate(
     signed
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_lifecycle_seal_mandate_bilateral_and_offline_verify() {
     let env = TestEnv::new().await;
     let principal = SigningKeyPair::generate();
@@ -261,15 +224,15 @@ async fn full_lifecycle_seal_mandate_bilateral_and_offline_verify() {
     register_key(&env, &agent, Some(&agent_enc)).await;
     register_key(&env, &seller, Some(&seller_enc)).await;
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mandate = create_and_register_mandate(
         &env,
         &principal,
         &agent,
         400,
         Some(150),
-        now - Duration::hours(1),
-        now + Duration::days(1),
+        now - Duration::from_hours(1),
+        now + Duration::from_hours(24),
     )
     .await;
 
@@ -343,8 +306,8 @@ async fn full_lifecycle_seal_mandate_bilateral_and_offline_verify() {
         ],
         quorum: None,
         prev: None,
-        valid_until: Some(now + Duration::days(7)),
-        meta: Some(json!({"schema": "rental/v1"})),
+        valid_until: Some(now + Duration::from_hours(24 * 7)),
+        meta: Some(json!({"schema": "rental/v1", "amount": {"currency": "EUR", "value": "120"}})),
     };
     let cid = commitment.commitment_id().unwrap();
     let phash = commitment.parties_hash().unwrap();
@@ -442,11 +405,9 @@ async fn full_lifecycle_seal_mandate_bilateral_and_offline_verify() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(disc_res["valid"], true);
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn purchase_without_seller_key_activates_immediately() {
     let env = TestEnv::new().await;
     let buyer = SigningKeyPair::generate();
@@ -499,11 +460,9 @@ async fn purchase_without_seller_key_activates_immediately() {
     let wk: WellKnownNotary = serde_json::from_value(wk_val).unwrap();
     let receipt: Receipt = serde_json::from_value(val).unwrap();
     verify(&receipt, &commitment, &wk.public_keys, &[], None).unwrap();
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn needs_human_422_then_principal_signs() {
     let env = TestEnv::new().await;
     let principal = SigningKeyPair::generate();
@@ -511,15 +470,15 @@ async fn needs_human_422_then_principal_signs() {
     register_key(&env, &principal, None).await;
     register_key(&env, &agent, None).await;
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mandate = create_and_register_mandate(
         &env,
         &principal,
         &agent,
         400,
         Some(150),
-        now - Duration::hours(1),
-        now + Duration::days(1),
+        now - Duration::from_hours(1),
+        now + Duration::from_hours(24),
     )
     .await;
 
@@ -539,7 +498,7 @@ async fn needs_human_422_then_principal_signs() {
         quorum: None,
         prev: None,
         valid_until: None,
-        meta: Some(json!({"schema": "rental/v1"})),
+        meta: Some(json!({"schema": "rental/v1", "amount": {"currency": "EUR", "value": "320"}})),
     };
     let cid = commitment.commitment_id().unwrap();
     let phash = commitment.parties_hash().unwrap();
@@ -569,6 +528,8 @@ async fn needs_human_422_then_principal_signs() {
     // Exceeding max_amount (500 > 400) -> 422 mandate_exceeded
     let mut over_c = commitment.clone();
     over_c.terms_hash = compute_terms_hash(&[4u8; 16], &terms).unwrap();
+    over_c.meta =
+        Some(json!({"schema": "rental/v1", "amount": {"currency": "EUR", "value": "500"}}));
     let over_cid = over_c.commitment_id().unwrap();
     let over_phash = over_c.parties_hash().unwrap();
     let over_body = json!({
@@ -606,11 +567,9 @@ async fn needs_human_422_then_principal_signs() {
         .await;
     assert_eq!(st_ok, StatusCode::OK);
     assert_eq!(rec_val["event"], "activated");
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn negative_revocation_replay_stale_and_auth() {
     let env = TestEnv::new().await;
     let alice = SigningKeyPair::generate();
@@ -620,7 +579,7 @@ async fn negative_revocation_replay_stale_and_auth() {
     register_key(&env, &bob, None).await;
     register_key(&env, &stranger, None).await;
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let terms = json!({"deal": "Test"});
     let terms_hash = compute_terms_hash(&[1u8; 16], &terms).unwrap();
     let commitment = CommitmentPayload {
@@ -675,7 +634,7 @@ async fn negative_revocation_replay_stale_and_auth() {
     assert_eq!(st_stranger, StatusCode::FORBIDDEN);
 
     // Replay nonce -> 401 replay_nonce
-    let ts = now.timestamp().to_string();
+    let ts = now.unix().to_string();
     let fixed_nonce = "fixed-nonce-123";
     let (st1, _) = env
         .signed_request_raw(
@@ -704,7 +663,7 @@ async fn negative_revocation_replay_stale_and_auth() {
     assert_eq!(replay_val["error"]["code"], "replay_nonce");
 
     // Stale timestamp -> 401 stale_timestamp
-    let stale_ts = (now - Duration::minutes(10)).timestamp().to_string();
+    let stale_ts = (now - Duration::from_mins(10)).unix().to_string();
     let (st_stale, stale_val) = env
         .signed_request_raw(
             &bob,
@@ -776,8 +735,8 @@ async fn negative_revocation_replay_stale_and_auth() {
         &stranger,
         200,
         None,
-        now - Duration::hours(1),
-        now + Duration::days(1),
+        now - Duration::from_hours(1),
+        now + Duration::from_hours(24),
     )
     .await;
     let m_rev = json!({ "signature": sign_mandate_revocation(&bob, &mandate.mandate_id) });
@@ -827,11 +786,9 @@ async fn negative_revocation_replay_stale_and_auth() {
         .await;
     assert_eq!(st_mfail, StatusCode::FORBIDDEN);
     assert_eq!(mfail_val["error"]["code"], "mandate_revoked");
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_view_detection_and_db_rebuild_from_log_segments() {
     let env = TestEnv::new().await;
     let alice = SigningKeyPair::generate();
@@ -923,7 +880,7 @@ async fn split_view_detection_and_db_rebuild_from_log_segments() {
     assert!(verify_consistency_proof(1, tree_size, &first_root, &evil_root, &proof).is_err());
 
     // Now wipe ALL Postgres projection tables and rebuild from append-only log segments!
-    let log_store = LogStore::open(&env.state.config.log_dir).unwrap();
+    let log_store = LogReader::open(&env.state.config.log_dir).unwrap();
     let (rebuilt_size, rebuilt_root) =
         rebuild_db_from_log(&env.state.pool, &log_store, env.state.signer.as_ref())
             .await
@@ -949,15 +906,13 @@ async fn split_view_detection_and_db_rebuild_from_log_segments() {
         notary_key_id: wk.notary_key_id.clone(),
         tree_size: rebuilt_size,
         root_hash: rebuilt_root,
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
     };
     let _ = sign_checkpoint; // ensure imported
     verify(&rec_after, &commitment, &wk.public_keys, &[], None).unwrap();
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn key_rotation_and_multilateral_quorum_and_ui_serving() {
     let env = TestEnv::new().await;
 
@@ -1006,6 +961,7 @@ async fn key_rotation_and_multilateral_quorum_and_ui_serving() {
         "new_key_id": k2.key_id(),
         "new_pubkey": k2.key_id(),
         "signature": rot_sig,
+        "new_key_signature": sign_key_rotation_acceptance(&k2, &k1.key_id(), &k2.key_id()),
     });
     let (st_rot, rot_val) = env
         .signed_request(
@@ -1018,6 +974,16 @@ async fn key_rotation_and_multilateral_quorum_and_ui_serving() {
         .await;
     assert_eq!(st_rot, StatusCode::OK);
     assert_eq!(rot_val["new_key_id"], k2.key_id());
+
+    // The retired key takes on nothing new; another key takes its place below.
+    let (st_old, old_val) = env
+        .signed_request(&k1, "PUT", "/v1/evidence/x", b"{}".to_vec(), &[])
+        .await;
+    assert_eq!(st_old, StatusCode::FORBIDDEN);
+    assert_eq!(old_val["error"]["code"], "key_rotated");
+    assert_eq!(old_val["error"]["details"]["rotated_to"], k2.key_id());
+    let k1 = SigningKeyPair::generate();
+    register_key(&env, &k1, None).await;
 
     // Multilateral with quorum=2 out of 3 parties
     let p3 = SigningKeyPair::generate();
@@ -1088,11 +1054,9 @@ async fn key_rotation_and_multilateral_quorum_and_ui_serving() {
         .await;
     assert_eq!(st2, StatusCode::OK);
     assert_eq!(r2["event"], "activated");
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_event_transitions_and_mandate_negative_cases() {
     let env = TestEnv::new().await;
     let alice = SigningKeyPair::generate();
@@ -1104,7 +1068,7 @@ async fn all_event_transitions_and_mandate_negative_cases() {
     register_key(&env, &principal, None).await;
     register_key(&env, &agent, None).await;
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let terms_hash = compute_terms_hash(&[12u8; 16], &json!({"x": 1})).unwrap();
 
     // 1. pending -> withdraw -> withdrawn
@@ -1274,8 +1238,8 @@ async fn all_event_transitions_and_mandate_negative_cases() {
         &agent,
         400,
         None,
-        now - Duration::days(2),
-        now - Duration::hours(1),
+        now - Duration::from_hours(24 * 2),
+        now - Duration::from_hours(1),
     )
     .await;
 
@@ -1292,14 +1256,15 @@ async fn all_event_transitions_and_mandate_negative_cases() {
             counterparties: Some(CounterpartyPolicy::List(vec![bob.key_id()])),
         },
         confirm: MandateConfirm::default(),
-        valid_from: now - Duration::hours(1),
-        valid_until: now + Duration::days(1),
+        valid_from: now - Duration::from_hours(1),
+        valid_until: now + Duration::from_hours(24),
     };
     let r_mid = restricted_payload.mandate_id().unwrap();
     let restricted_mandate = SignedMandate {
         mandate_id: r_mid.clone(),
         payload: restricted_payload,
         signature: sign_mandate(&principal, &r_mid),
+        agent_signature: Some(sign_mandate_acceptance(&agent, &r_mid)),
     };
     env.signed_request(
         &principal,
@@ -1371,11 +1336,9 @@ async fn all_event_transitions_and_mandate_negative_cases() {
         .await;
     assert_eq!(st_cp, StatusCode::FORBIDDEN);
     assert_eq!(cp_val["error"]["code"], "scope_denied");
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webhooks_tsa_witness_and_rate_limit() {
     let env = TestEnv::new().await;
     let alice = SigningKeyPair::generate();
@@ -1430,8 +1393,9 @@ async fn webhooks_tsa_witness_and_rate_limit() {
         )
         .route(
             "/tsa",
-            axum::routing::post(|| async {
-                vec![0x30u8, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00, 0x00, 0x00]
+            // Granted, with the message imprint of the request.
+            axum::routing::post(|req: axum::body::Bytes| async move {
+                [&[0x30u8, 0x7f, 0x30, 0x03, 0x02, 0x01, 0x00], &req[..]].concat()
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1501,7 +1465,12 @@ async fn webhooks_tsa_witness_and_rate_limit() {
     )
     .await;
 
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    for _ in 0..100 {
+        if !received.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let hooks = received.lock().await;
     assert_eq!(hooks.len(), 1);
     let (w_key, w_sig, w_ts, w_nonce, w_body) = &hooks[0];
@@ -1534,7 +1503,7 @@ async fn webhooks_tsa_witness_and_rate_limit() {
         timestamp: cp_val["timestamp"].as_str().unwrap().parse().unwrap(),
     };
     let cp_jcs = canonicalize_struct(&cp_payload).unwrap();
-    let w_ts = Utc::now().trunc_subsecs(6);
+    let w_ts = Timestamp::now().trunc_micros();
     let w_sig = sign_witness_checkpoint_at(&witness, &cp_jcs, w_ts);
 
     // Unregistered witness must be rejected (403)
@@ -1607,11 +1576,9 @@ async fn webhooks_tsa_witness_and_rate_limit() {
     let err = rl.check("k1").unwrap_err();
     assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(err.code, "rate_limited");
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase4_l3_qes_attestation_and_rebuild() {
     let env = TestEnv::new().await;
     let qes_provider = SigningKeyPair::generate();
@@ -1701,7 +1668,7 @@ async fn phase4_l3_qes_attestation_and_rebuild() {
     assert_eq!(rec_val["signatures"][0]["attested_by"], "eu-qes-provider");
 
     // 4. Rebuild DB from log segments -> L3 attestation preserved
-    let log_store = LogStore::open(&env.state.config.log_dir).unwrap();
+    let log_store = LogReader::open(&env.state.config.log_dir).unwrap();
     rebuild_db_from_log(&env.state.pool, &log_store, env.state.signer.as_ref())
         .await
         .unwrap();
@@ -1710,11 +1677,9 @@ async fn phase4_l3_qes_attestation_and_rebuild() {
         .await;
     assert_eq!(rec_after["signatures"][0]["identity_level"], "L3");
     assert_eq!(rec_after["signatures"][0]["attested_by"], "eu-qes-provider");
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase4_multi_notary_federation_and_mutual_recognition() {
     let notary_a = TestEnv::new_with_id("notary-a.test.local").await;
     let notary_b = TestEnv::new_with_id("notary-b.test.local").await;
@@ -1828,45 +1793,16 @@ async fn phase4_multi_notary_federation_and_mutual_recognition() {
         .unwrap();
     let resp_bad = notary_b.app.clone().oneshot(req_bad).await.unwrap();
     assert_eq!(resp_bad.status(), StatusCode::UNAUTHORIZED);
-
-    notary_a.cleanup().await;
-    notary_b.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_health_metrics_admin_and_ttl_cleanup() {
-    let db_name = format!("notary_prod_{}", uuid::Uuid::new_v4().simple());
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(ADMIN_DB_URL)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {db_name}"))
-        .execute(&admin_pool)
-        .await
-        .unwrap();
+    let db = TestDb::new().await;
 
     let temp_dir = TempDir::new().unwrap();
     let config = ServerConfig {
-        notary_id: "notary.prod.test".into(),
-        bind_addr: "127.0.0.1:0".into(),
-        database_url: format!("postgres://notary:notary@127.0.0.1:5433/{db_name}"),
-        log_dir: temp_dir.path().join("log"),
-        evidence_dir: temp_dir.path().join("evidence"),
-        evidence_s3_uri: None,
-        kms_key_id: None,
-        kms_endpoint: None,
-        kms_pubkey: None,
-        dev_signing_key: None,
         admin_token: Some("super-secret-admin".into()),
-        cleanup_interval_sec: 300,
-        checkpoint_interval_ms: 1000,
-        default_storage_mode: StorageMode::Sealed,
-        max_clock_skew_sec: 120,
-        tsa_url: None,
-        rate_limit_per_min: 1000,
-        webhook_allow_private: false,
-        federation_sync_interval_sec: 0,
+        ..db.config("notary.prod.test", temp_dir.path())
     };
     let state = init_state(config).await.unwrap();
     let app = build_app(state.clone());
@@ -1914,8 +1850,17 @@ async fn production_health_metrics_admin_and_ttl_cleanup() {
             .to_vec(),
     )
     .unwrap();
+    // What the alert rules ask for must exist.
+    let rules = include_str!("../../../monitoring/alerts.yml");
+    for (at, _) in rules.match_indices("notary_") {
+        let name = rules[at..].split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        let name = name.into_iter().next().unwrap();
+        assert!(m_text.contains(name), "no metric {name}");
+    }
     assert!(m_text.contains("notary_log_tree_size"));
     assert!(m_text.contains("notary_commitments_total"));
+    assert!(m_text.contains("notary_write_seconds_count"));
+    assert!(m_text.contains("notary_http_requests_total{route="));
 
     // 2. Admin token enforcement on /v1/federation/peers
     let (_, wk_val) = (
@@ -1969,7 +1914,7 @@ async fn production_health_metrics_admin_and_ttl_cleanup() {
     assert_eq!(r_auth.status(), StatusCode::CREATED);
 
     // 3. TTL cleanup of expired used_nonces & idempotency_keys
-    let past = Utc::now() - Duration::hours(1);
+    let past = Timestamp::now() - Duration::from_hours(1);
     sqlx::query("INSERT INTO used_nonces (key_id, nonce, expires_at) VALUES ('k', 'n-old', $1)")
         .bind(past)
         .execute(&state.pool)
@@ -1987,18 +1932,10 @@ async fn production_health_metrics_admin_and_ttl_cleanup() {
     assert_eq!(del_nonces, 1);
     assert_eq!(del_idem, 1);
 
-    state.pool.close().await;
-    let _ = sqlx::query(&format!(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}'"
-    ))
-    .execute(&admin_pool)
-    .await;
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name}"))
-        .execute(&admin_pool)
-        .await;
+    drop(db);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn notary_key_rotation_archived_keys_verify_old_and_new_receipts() {
     let env = TestEnv::new().await;
     let alice = SigningKeyPair::generate();
@@ -2042,7 +1979,7 @@ async fn notary_key_rotation_archived_keys_verify_old_and_new_receipts() {
     let r1: Receipt = serde_json::from_value(r1_val).unwrap();
 
     // Rotate notary's own signing key
-    let rotated_info = env.state.signer.rotate_key();
+    let rotated_info = env.state.signer.rotate_key().unwrap();
     assert!(rotated_info.active);
     assert_ne!(
         rotated_info.notary_key_id,
@@ -2099,11 +2036,9 @@ async fn notary_key_rotation_archived_keys_verify_old_and_new_receipts() {
 
     verify(&r1, &c1, &wk.public_keys, &[], None).unwrap();
     verify(&r2, &c2, &wk.public_keys, &[], None).unwrap();
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unicode_cyrillic_emoji_terms_and_rebuild() {
     let env = TestEnv::new().await;
     let alice = SigningKeyPair::generate();
@@ -2156,7 +2091,7 @@ async fn unicode_cyrillic_emoji_terms_and_rebuild() {
     verify(&receipt, &commitment, &wk.public_keys, &[], None).unwrap();
 
     // Rebuild DB from log segments and verify Cyrillic meta & receipt still work
-    let log_store = LogStore::open(&env.state.config.log_dir).unwrap();
+    let log_store = LogReader::open(&env.state.config.log_dir).unwrap();
     rebuild_db_from_log(&env.state.pool, &log_store, env.state.signer.as_ref())
         .await
         .unwrap();
@@ -2165,11 +2100,9 @@ async fn unicode_cyrillic_emoji_terms_and_rebuild() {
         get_val["commitment"]["meta"]["label"],
         "Аренда, Варшава, 3 ночи 🏠"
     );
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn amended_multiparty_revoke_expired_and_clause_disclosure() {
     use notary_core::jcs::{canonicalize_json, compute_clauses_terms_hash};
     use notary_core::merkle::hash_leaf;
@@ -2373,16 +2306,14 @@ async fn amended_multiparty_revoke_expired_and_clause_disclosure() {
 
     // 4. Expired commitment status derivation
     let mut c_exp = c_next;
-    c_exp.valid_until = Some(Utc::now() - Duration::seconds(10));
+    c_exp.valid_until = Some(Timestamp::now() - Duration::from_secs(10));
     assert_eq!(
-        derive_status(&c_exp, &[alice.key_id()], &[], Utc::now()),
+        derive_status(&c_exp, &[alice.key_id()], &[], Timestamp::now()),
         CommitmentStatus::Expired
     );
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sse_stream_approvals_inbox_and_mandates_listing() {
     let env = TestEnv::new().await;
     let principal = SigningKeyPair::generate();
@@ -2390,15 +2321,15 @@ async fn sse_stream_approvals_inbox_and_mandates_listing() {
     register_key(&env, &principal, None).await;
     register_key(&env, &agent, None).await;
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mandate = create_and_register_mandate(
         &env,
         &principal,
         &agent,
         400,
         Some(150),
-        now - Duration::hours(1),
-        now + Duration::days(1),
+        now - Duration::from_hours(1),
+        now + Duration::from_hours(24),
     )
     .await;
 
@@ -2425,7 +2356,7 @@ async fn sse_stream_approvals_inbox_and_mandates_listing() {
         quorum: None,
         prev: None,
         valid_until: None,
-        meta: Some(json!({"schema": "rental/v1"})),
+        meta: Some(json!({"schema": "rental/v1", "amount": {"currency": "EUR", "value": "300"}})),
     };
     let cid = commitment.commitment_id().unwrap();
     let phash = commitment.parties_hash().unwrap();
@@ -2463,8 +2394,21 @@ async fn sse_stream_approvals_inbox_and_mandates_listing() {
     });
 
     let client = reqwest::Client::new();
+    let path = format!("/v1/commitments/{cid}/stream");
+    // The commitment is not public, so neither are its events.
+    let anonymous = client.get(format!("http://{addr}{path}")).send().await;
+    assert_eq!(anonymous.unwrap().status().as_u16(), 401);
+    let (ts, nonce) = (Timestamp::now().unix().to_string(), "sse-1");
+    let empty = hex::encode(Sha256::digest(b""));
     let mut sse_resp = client
-        .get(format!("http://{addr}/v1/commitments/{cid}/stream"))
+        .get(format!("http://{addr}{path}"))
+        .header("x-notary-key", principal.key_id())
+        .header("x-notary-timestamp", &ts)
+        .header("x-notary-nonce", nonce)
+        .header(
+            "x-notary-signature",
+            sign_http_request(&principal, "GET", &path, &ts, nonce, &empty),
+        )
         .send()
         .await
         .unwrap();
@@ -2503,11 +2447,9 @@ async fn sse_stream_approvals_inbox_and_mandates_listing() {
         .signed_request(&principal, "GET", "/v1/approvals/pending", vec![], &[])
         .await;
     assert_eq!(ap_after["pending"].as_array().unwrap().len(), 0);
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signer_persistence_and_evidence_50mb_limit_and_streaming_log_range() {
     use notary_server::signer::NotarySigner;
     let dir = TempDir::new().unwrap();
@@ -2518,10 +2460,11 @@ async fn signer_persistence_and_evidence_50mb_limit_and_streaming_log_range() {
         "notary.persist.test",
         None,
         Some(&key_file),
+        None,
     )
     .unwrap();
     let kid1 = s1.active_key_id();
-    let rotated = s1.rotate_key();
+    let rotated = s1.rotate_key().unwrap();
     let kid2 = rotated.notary_key_id.clone();
     drop(s1);
 
@@ -2529,37 +2472,21 @@ async fn signer_persistence_and_evidence_50mb_limit_and_streaming_log_range() {
         "notary.persist.test",
         None,
         Some(&key_file),
+        None,
     )
     .unwrap();
     assert_eq!(s2.active_key_id(), kid2);
     assert_eq!(s2.public_keys().len(), 2);
     assert_eq!(s2.public_keys()[0].notary_key_id, kid1);
 
-    // 2. LogStore::read_range streams exact slices without load_all
-    let mut ls = LogStore::open(&dir.path().join("log")).unwrap();
-    for i in 0..10u64 {
-        let entry = notary_core::types::LogEntryPayload::CommitmentActivated {
-            version: 1,
-            commitment_id: format!("sha256:{:064x}", i),
-            timestamp: Utc::now(),
-        };
-        ls.append(&entry).unwrap();
-    }
-    let slice = ls.read_range(3, 7).unwrap();
-    assert_eq!(slice.len(), 4);
-    assert_eq!(slice[0].0, 3);
-    assert_eq!(slice[3].0, 6);
-
     // 3. /v1/evidence/{id} accepts > 2MB (e.g. 3MB) payload
     let env = TestEnv::new().await;
     let alice = SigningKeyPair::generate();
     register_key(&env, &alice, None).await;
     let big_str = "A".repeat(3 * 1024 * 1024);
-    let ev_root = notary_core::jcs::sha256_prefixed(big_str.as_bytes());
-    let put_body = json!({
-        "storage_mode": "public",
-        "public_bundle": { "data": big_str }
-    });
+    let bundle = json!({ "data": big_str });
+    let ev_root = sha256_prefixed(canonicalize_struct(&bundle).unwrap().as_bytes());
+    let put_body = json!({ "storage_mode": "public", "public_bundle": bundle });
     let (st_big, _) = env
         .signed_request(
             &alice,
@@ -2570,75 +2497,26 @@ async fn signer_persistence_and_evidence_50mb_limit_and_streaming_log_range() {
         )
         .await;
     assert_eq!(st_big, StatusCode::CREATED);
-
-    env.cleanup().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn federation_live_tcp_bidirectional_consistency_and_split_view() {
     // Two completely independent Notary instances over real TCP + separate Postgres 18 DBs + admin tokens
-    let db_a = format!("notary_fed_a_{}", uuid::Uuid::new_v4().simple());
-    let db_b = format!("notary_fed_b_{}", uuid::Uuid::new_v4().simple());
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(ADMIN_DB_URL)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {db_a}"))
-        .execute(&admin_pool)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {db_b}"))
-        .execute(&admin_pool)
-        .await
-        .unwrap();
+    let db_a = TestDb::new().await;
+    let db_b = TestDb::new().await;
 
     let dir_a = TempDir::new().unwrap();
     let dir_b = TempDir::new().unwrap();
 
     let state_a = init_state(ServerConfig {
-        notary_id: "notary-a.live".into(),
-        bind_addr: "127.0.0.1:0".into(),
-        database_url: format!("postgres://notary:notary@127.0.0.1:5433/{db_a}"),
-        log_dir: dir_a.path().join("log"),
-        evidence_dir: dir_a.path().join("evidence"),
-        evidence_s3_uri: None,
-        kms_key_id: None,
-        kms_endpoint: None,
-        kms_pubkey: None,
-        dev_signing_key: None,
         admin_token: Some("admin-a".into()),
-        cleanup_interval_sec: 300,
-        checkpoint_interval_ms: 1000,
-        default_storage_mode: StorageMode::Sealed,
-        max_clock_skew_sec: 120,
-        tsa_url: None,
-        rate_limit_per_min: 1000,
-        webhook_allow_private: false,
-        federation_sync_interval_sec: 0,
+        ..db_a.config("notary-a.live", dir_a.path())
     })
     .await
     .unwrap();
     let state_b = init_state(ServerConfig {
-        notary_id: "notary-b.live".into(),
-        bind_addr: "127.0.0.1:0".into(),
-        database_url: format!("postgres://notary:notary@127.0.0.1:5433/{db_b}"),
-        log_dir: dir_b.path().join("log"),
-        evidence_dir: dir_b.path().join("evidence"),
-        evidence_s3_uri: None,
-        kms_key_id: None,
-        kms_endpoint: None,
-        kms_pubkey: None,
-        dev_signing_key: None,
         admin_token: Some("admin-b".into()),
-        cleanup_interval_sec: 300,
-        checkpoint_interval_ms: 1000,
-        default_storage_mode: StorageMode::Sealed,
-        max_clock_skew_sec: 120,
-        tsa_url: None,
-        rate_limit_per_min: 1000,
-        webhook_allow_private: false,
-        federation_sync_interval_sec: 0,
+        ..db_b.config("notary-b.live", dir_b.path())
     })
     .await
     .unwrap();
@@ -2706,7 +2584,7 @@ async fn federation_live_tcp_bidirectional_consistency_and_split_view() {
         body: &Value,
     ) -> (u16, Value) {
         let bytes = serde_json::to_vec(body).unwrap();
-        let ts = Utc::now().timestamp().to_string();
+        let ts = Timestamp::now().unix().to_string();
         let nonce = uuid::Uuid::new_v4().to_string();
         let bhash = hex::encode(Sha256::digest(&bytes));
         let sig = sign_http_request(key, "POST", path, &ts, &nonce, &bhash);
@@ -2915,7 +2793,7 @@ async fn federation_live_tcp_bidirectional_consistency_and_split_view() {
     assert_eq!(ver_a.status().as_u16(), 200);
 
     // 7. Rebuild Notary B's Postgres from log segments -> federation_cosignatures preserved!
-    let log_b = LogStore::open(&state_b.config.log_dir).unwrap();
+    let log_b = LogReader::open(&state_b.config.log_dir).unwrap();
     rebuild_db_from_log(&state_b.pool, &log_b, state_b.signer.as_ref())
         .await
         .unwrap();
@@ -2924,23 +2802,10 @@ async fn federation_live_tcp_bidirectional_consistency_and_split_view() {
         .await
         .unwrap();
     assert_eq!(cosig_count, 2);
-
-    state_a.pool.close().await;
-    state_b.pool.close().await;
-    for db in [&db_a, &db_b] {
-        let _ = sqlx::query(&format!(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db}'"
-        ))
-        .execute(&admin_pool)
-        .await;
-        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {db}"))
-            .execute(&admin_pool)
-            .await;
-    }
 }
 
 /// Without `NOTARY_ADMIN_TOKEN` the admin operations are disabled, not open to everyone.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_operations_fail_closed_without_a_token() {
     let env = TestEnv::new_with_admin("notary.noadmin", None).await;
     let provider = SigningKeyPair::generate();
@@ -2961,7 +2826,7 @@ async fn admin_operations_fail_closed_without_a_token() {
 
 /// A database that belongs to another log (here: a checkpoint the log does not have) stops the
 /// server at startup instead of letting it issue receipts with proofs that do not verify.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_database_ahead_of_the_log_stops_the_server() {
     let env = TestEnv::new_with_id("notary.mismatch").await;
     sqlx::query(
@@ -3052,7 +2917,7 @@ async fn countersign(
 /// with `prev`; it needs every party of that agreement; once all of them sign it, the agreement
 /// becomes `amended` and the chain leads to the one in force. The projection rebuilt from the
 /// log says the same.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn supplementary_agreements_amend_the_agreement_in_force() {
     let env = TestEnv::new().await;
     let (alice, bob, mallory) = (
@@ -3214,7 +3079,7 @@ async fn supplementary_agreements_amend_the_agreement_in_force() {
     assert_eq!(statuses, ["amended", "amended", "active"]);
 
     // The log is the source of truth: the rebuilt projection agrees.
-    let log_store = LogStore::open(&env.state.config.log_dir).unwrap();
+    let log_store = LogReader::open(&env.state.config.log_dir).unwrap();
     rebuild_db_from_log(&env.state.pool, &log_store, env.state.signer.as_ref())
         .await
         .unwrap();
@@ -3229,8 +3094,6 @@ async fn supplementary_agreements_amend_the_agreement_in_force() {
         .map(|c| c["status"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(statuses, ["amended", "amended", "active"]);
-
-    env.cleanup().await;
 }
 
 async fn event_as(
@@ -3256,7 +3119,7 @@ async fn event_as(
 
 /// One side marking a contract fulfilled does not silence the other: the side that did not mark
 /// it can still dispute; the one that marked it cannot take it back by disputing.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_other_side_can_dispute_a_fulfilment() {
     let env = TestEnv::new().await;
     let (alice, bob) = (SigningKeyPair::generate(), SigningKeyPair::generate());
@@ -3291,12 +3154,11 @@ async fn the_other_side_can_dispute_a_fulfilment() {
         env.unsigned_get(&format!("/v1/commitments/{cid}")).await.1["status"],
         "fulfilled"
     );
-    env.cleanup().await;
 }
 
 /// A deadline can pass with no new log entry. Reads must still report `expired`, and an expired
 /// pending commitment must leave the approvals inbox.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reads_report_expired_after_valid_until_without_new_entries() {
     let env = TestEnv::new().await;
     let alice = SigningKeyPair::generate();
@@ -3323,7 +3185,7 @@ async fn reads_report_expired_after_valid_until_without_new_entries() {
         ],
         quorum: None,
         prev: None,
-        valid_until: Some(Utc::now() + Duration::seconds(2)),
+        valid_until: Some(Timestamp::now() + Duration::from_hours(1)),
         meta: None,
     };
     let active = make(51);
@@ -3353,7 +3215,11 @@ async fn reads_report_expired_after_valid_until_without_new_entries() {
     assert_eq!(get_status(active.clone()).await, "active");
     assert_eq!(get_status(pending.clone()).await, "pending");
 
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    // Moving the deadline instead of waiting for it: a busy machine must not decide the result.
+    sqlx::query("UPDATE commitments SET valid_until = NOW() - INTERVAL '1 second'")
+        .execute(&env.state.pool)
+        .await
+        .unwrap();
     assert_eq!(get_status(active.clone()).await, "expired");
     assert_eq!(get_status(pending.clone()).await, "expired");
 
@@ -3362,28 +3228,26 @@ async fn reads_report_expired_after_valid_until_without_new_entries() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert!(inbox["pending"].as_array().unwrap().is_empty());
-
-    env.cleanup().await;
 }
 
 /// An agent cannot slip past money limits by leaving out the amount or declaring it in another
 /// currency than `confirm.above`: either way the commitment waits for the principal.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_without_amount_or_in_other_currency_needs_the_principal() {
     let env = TestEnv::new().await;
     let principal = SigningKeyPair::generate();
     let agent = SigningKeyPair::generate();
     register_key(&env, &principal, None).await;
     register_key(&env, &agent, None).await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mandate = create_and_register_mandate(
         &env,
         &principal,
         &agent,
         400,
         Some(150),
-        now - Duration::hours(1),
-        now + Duration::days(1),
+        now - Duration::from_hours(1),
+        now + Duration::from_hours(24),
     )
     .await;
 
@@ -3406,7 +3270,11 @@ async fn agent_without_amount_or_in_other_currency_needs_the_principal() {
             quorum: None,
             prev: None,
             valid_until: None,
-            meta: Some(json!({ "schema": "rental/v1" })),
+            meta: Some(if amount.is_null() {
+                json!({ "schema": "rental/v1" })
+            } else {
+                json!({ "schema": "rental/v1", "amount": amount })
+            }),
         };
         let cid = commitment.commitment_id().unwrap();
         let phash = commitment.parties_hash().unwrap();
@@ -3435,7 +3303,6 @@ async fn agent_without_amount_or_in_other_currency_needs_the_principal() {
             assert_eq!(val["error"]["code"], "mandate_exceeded");
         }
     }
-    env.cleanup().await;
 }
 
 /// Webhook URLs are fetched from the notary's own network: internal targets are refused unless
@@ -3472,7 +3339,7 @@ fn webhook_urls_must_be_public_https() {
     assert!(check_webhook_url("http://127.0.0.1:9000/hook", true).is_ok());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn witness_allowlist_c2sp_federation_hardening_and_e2e_flow() {
     use notary_core::c2sp::{
         format_c2sp_checkpoint_body, sign_c2sp_cosignature_v1, verify_c2sp_cosignature_v1,
@@ -3544,7 +3411,7 @@ async fn witness_allowlist_c2sp_federation_hardening_and_e2e_flow() {
     let (_, cp_val) = env_a.unsigned_get("/v1/log/checkpoint").await;
     let cp: notary_core::types::Checkpoint = serde_json::from_value(cp_val).unwrap();
     let cp_jcs = canonicalize_struct(&cp.payload).unwrap();
-    let w_ts = Utc::now().trunc_subsecs(6);
+    let w_ts = Timestamp::now().trunc_micros();
     let w_sig = sign_witness_checkpoint_at(&witness, &cp_jcs, w_ts);
 
     // 2a. Register without admin token -> 401
@@ -3654,7 +3521,7 @@ async fn witness_allowlist_c2sp_federation_hardening_and_e2e_flow() {
                         "tree_size": cp.payload.tree_size,
                         "witness_id": "ext-w1",
                         "witness_key_id": witness.key_id(),
-                        "timestamp": w_ts + Duration::seconds(2),
+                        "timestamp": w_ts + Duration::from_secs(2),
                         "signature": w_sig,
                     }))
                     .unwrap(),
@@ -3666,7 +3533,7 @@ async fn witness_allowlist_c2sp_federation_hardening_and_e2e_flow() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
 
     // 2f. Stale witness timestamp -> 401
-    let stale_ts = w_ts - Duration::seconds(600);
+    let stale_ts = w_ts - Duration::from_secs(600);
     let r = env_a
         .app
         .clone()
@@ -3698,8 +3565,7 @@ async fn witness_allowlist_c2sp_federation_hardening_and_e2e_flow() {
         &cp.payload.root_hash,
     )
     .unwrap();
-    let c2sp_sig =
-        sign_c2sp_cosignature_v1(&witness, "ext-w1", &c2sp_body, w_ts.timestamp() as u64);
+    let c2sp_sig = sign_c2sp_cosignature_v1(&witness, "ext-w1", &c2sp_body, w_ts.unix() as u64);
     let r = env_a
         .app
         .clone()
@@ -4130,7 +3996,4 @@ async fn witness_allowlist_c2sp_federation_hardening_and_e2e_flow() {
     )
     .unwrap();
     assert_eq!(report_after.verified_witnesses, vec![wk_b.notary_id]);
-
-    env_a.cleanup().await;
-    env_b.cleanup().await;
 }

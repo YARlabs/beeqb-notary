@@ -4,6 +4,12 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  # New advisories appear without any commit.
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,15 +38,67 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --workspace
+      - name: Test with a key in OpenBao and evidence in S3
+        env:
+          NOTARY_TEST_VAULT: http://127.0.0.1:8200
+          NOTARY_TEST_S3: http://127.0.0.1:7070
+        run: |
+          docker run -d -p 8200:8200 -e BAO_DEV_ROOT_TOKEN_ID=root openbao/openbao server -dev
+          docker run -d -p 7070:7070 -e ROOT_ACCESS_KEY=test -e ROOT_SECRET_KEY=testsecret versity/versitygw --port :7070 posix /tmp
+          curl -sf --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8200/v1/sys/health
+          curl -s --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:7070/
+          cargo test -p notary-server --test external_tests
+      - name: Fuzz the verifier
+        env:
+          NOTARY_FUZZ_ROUNDS: 300000
+        run: cargo test -p notary-core --test verify_tests damaged
+
+      - name: Test the clients against this server
+        env:
+          NOTARY_DATABASE_URL: postgres://notary:notary@127.0.0.1:5433/notary
+          NOTARY_BIND_ADDR: 127.0.0.1:8090
+          NOTARY_LOG_DIR: ${{ runner.temp }}/log
+          NOTARY_EVIDENCE_DIR: ${{ runner.temp }}/evidence
+          NOTARY_TEST_SERVER_URL: http://127.0.0.1:8090
+          NOTARY_ADMIN_TOKEN: test-admin
+          NOTARY_TEST_ADMIN_TOKEN: test-admin
+        run: |
+          target/debug/notary-server &
+          curl -sf --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:8090/readyz
+          npm --prefix mcp/notary-mcp test
+          npm --prefix sdk/typescript test
+          pip install --break-system-packages 'cryptography>=42'
+          PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests
+          node --test crates/notary-server/tests/console_unit.test.mjs crates/notary-server/tests/console.test.mjs
+
+      - name: Check the alert rules
+        run: docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool prom/prometheus check rules /m/alerts.yml
+
+  dependencies:
+    name: Known vulnerabilities, licenses & sources
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  image:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build .
 
   sdks:
-    name: TypeScript, Python & Dart SDK Tests
+    name: MCP, TypeScript, Python & Dart Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,6 +109,8 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dart-lang/setup-dart@v1
+      - name: Test Node MCP server
+        run: npm --prefix mcp/notary-mcp test
       - name: Test TypeScript SDK
         run: node --test sdk/typescript/test/sdk.test.mjs
       - name: Test Python SDK

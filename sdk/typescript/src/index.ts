@@ -1,17 +1,14 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, sign, verify } from "node:crypto";
 
+import { jcsCanonicalize } from "./verify.mjs";
+
+export { canonicalTimestamp, jcsCanonicalize, normalizeCommitment, verifyReceipt } from "./verify.mjs";
+export type { NotaryPublicKey, TrustedWitness, VerificationReport, VerifyReceiptOptions } from "./verify.mjs";
+
 export interface NotaryKeyPair {
   keyId: string;
   publicKeyDer: Buffer;
   privateKeyDer: Buffer;
-}
-
-export function jcsCanonicalize(val: unknown): string {
-  if (val === null || typeof val !== "object") return JSON.stringify(val);
-  if (Array.isArray(val)) return "[" + val.map(jcsCanonicalize).join(",") + "]";
-  const obj = val as Record<string, unknown>;
-  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
-  return "{" + keys.map((k) => JSON.stringify(k) + ":" + jcsCanonicalize(obj[k])).join(",") + "}";
 }
 
 export function sha256Prefixed(data: Buffer | string): string {
@@ -83,10 +80,32 @@ export function signMandateRevocation(kp: NotaryKeyPair, mandateId: string): str
   return signDomain(kp.privateKeyDer, Buffer.from(`NOTARY-v1/mandate-revoke\0${mandateId}`, "utf8"));
 }
 
+/** Signed with the agent's key: a mandate has no effect before that. */
+export function signMandateAcceptance(agentKp: NotaryKeyPair, mandateId: string): string {
+  return signDomain(agentKp.privateKeyDer, Buffer.from(`NOTARY-v1/mandate-accept\0${mandateId}`, "utf8"));
+}
+
+/** Signed with the new key: whoever rotates must hold both. */
+export function signKeyRotationAcceptance(newKp: NotaryKeyPair, oldKeyId: string, newKeyId: string): string {
+  return signDomain(newKp.privateKeyDer, Buffer.from(`NOTARY-v1/key-rotate-accept\0${oldKeyId}\0${newKeyId}`, "utf8"));
+}
+
+/** `data` is parsed JSON, or the text when the answer is something else (a proxy's error page). */
+async function readResponse(res: Response): Promise<{ status: number; data: any }> {
+  const text = await res.text();
+  try {
+    return { status: res.status, data: JSON.parse(text) };
+  } catch {
+    return { status: res.status, data: text };
+  }
+}
+
 export class NotaryClient {
   private readonly baseUrl: string;
-  constructor(baseUrl: string) {
+  private readonly timeoutMs: number;
+  constructor(baseUrl: string, options: { timeoutMs?: number } = {}) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
+    this.timeoutMs = options.timeoutMs ?? 120_000;
   }
 
   private async publicFetch(method: string, path: string, body?: unknown, extraHeaders: Record<string, string> = {}) {
@@ -97,11 +116,9 @@ export class NotaryClient {
         ...extraHeaders,
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
-    const text = await res.text();
-    let data: unknown = text;
-    try { data = JSON.parse(text); } catch {}
-    return { status: res.status, data };
+    return readResponse(res);
   }
 
   private async signedFetch(
@@ -127,8 +144,9 @@ export class NotaryClient {
         ...extraHeaders,
       },
       body: body !== undefined ? bodyStr : undefined,
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
-    return { status: res.status, data: await res.json() };
+    return readResponse(res);
   }
 
   healthz = () => this.publicFetch("GET", "/healthz");
@@ -136,6 +154,7 @@ export class NotaryClient {
   wellKnown = () => this.publicFetch("GET", "/.well-known/notary");
 
   keys = {
+    /** The server records every new key as L0; a higher level takes `attest` by a provider. */
     register: (kp: NotaryKeyPair, encPubkey?: string, identityLevel = "L0") =>
       this.signedFetch(kp, "POST", "/v1/keys", {
         key_id: kp.keyId,
@@ -149,6 +168,7 @@ export class NotaryClient {
         new_pubkey: newKp.keyId,
         new_enc_pubkey: newEncPubkey ?? null,
         signature: signKeyRotation(oldKp, oldKp.keyId, newKp.keyId),
+        new_key_signature: signKeyRotationAcceptance(newKp, oldKp.keyId, newKp.keyId),
       }),
     revoke: (kp: NotaryKeyPair) =>
       this.signedFetch(kp, "POST", `/v1/keys/${encodeURIComponent(kp.keyId)}/revoke`, {
@@ -173,6 +193,11 @@ export class NotaryClient {
     create: (principalKp: NotaryKeyPair, mandate: Record<string, unknown>) =>
       this.signedFetch(principalKp, "POST", "/v1/mandates", mandate),
     list: (kp: NotaryKeyPair) => this.signedFetch(kp, "GET", "/v1/mandates"),
+    /** Agree, as the agent, to act under a mandate. */
+    accept: (agentKp: NotaryKeyPair, mandateId: string) =>
+      this.signedFetch(agentKp, "POST", `/v1/mandates/${encodeURIComponent(mandateId)}/accept`, {
+        signature: signMandateAcceptance(agentKp, mandateId),
+      }),
     revoke: (principalKp: NotaryKeyPair, mandateId: string) =>
       this.signedFetch(principalKp, "POST", `/v1/mandates/${encodeURIComponent(mandateId)}/revoke`, {
         signature: signMandateRevocation(principalKp, mandateId),
@@ -192,6 +217,12 @@ export class NotaryClient {
         payload,
         idempotencyKey ? { "idempotency-key": idempotencyKey } : {},
       ),
+    /** Commitments of this key, newest first; `data.next` is `before` of the following page. */
+    list: (kp: NotaryKeyPair, options: { status?: string; before?: number; limit?: number } = {}) => {
+      const query = new URLSearchParams();
+      for (const [name, value] of Object.entries(options)) if (value !== undefined) query.set(name, String(value));
+      return this.signedFetch(kp, "GET", `/v1/commitments${query.size ? `?${query}` : ""}`);
+    },
     get: (kp: NotaryKeyPair, cid: string) =>
       this.signedFetch(kp, "GET", `/v1/commitments/${encodeURIComponent(cid)}`),
     chain: (kp: NotaryKeyPair, cid: string) =>
@@ -225,13 +256,16 @@ export class NotaryClient {
   log = {
     checkpoint: () => this.publicFetch("GET", "/v1/log/checkpoint"),
     checkpointC2sp: async () => {
-      const res = await fetch(`${this.baseUrl}/v1/log/checkpoint.txt`);
+      const res = await fetch(`${this.baseUrl}/v1/log/checkpoint.txt`, {
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
       return { status: res.status, data: await res.text() };
     },
     inclusionProof: (leaf: number, treeSize?: number) =>
       this.publicFetch("GET", `/v1/log/proof/inclusion?leaf=${leaf}${treeSize !== undefined ? `&tree_size=${treeSize}` : ""}`),
     consistencyProof: (from: number, to: number) =>
       this.publicFetch("GET", `/v1/log/proof/consistency?from=${from}&to=${to}`),
+    /** One page; `data.next` is where the following page starts and is missing on the last one. */
     entries: (from = 0, to?: number) =>
       this.publicFetch("GET", `/v1/log/entries?from=${from}${to !== undefined ? `&to=${to}` : ""}`),
     witness: (payload: Record<string, unknown>) =>

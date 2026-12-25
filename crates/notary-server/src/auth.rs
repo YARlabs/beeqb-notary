@@ -1,13 +1,26 @@
 use axum::http::HeaderMap;
-use chrono::{DateTime, Utc};
+use notary_core::Timestamp;
 use notary_core::keys::verify_http_request_signature;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
+use crate::access::key_state;
 use crate::error::ApiError;
 
 pub struct AuthenticatedRequest {
     pub key_id: String,
+}
+
+/// Which keys may make a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyUse {
+    /// Any key that is not revoked, registered or not (registration, identity providers).
+    Unregistered,
+    /// A registered key, also one that was replaced: it still reads, reports events on what it
+    /// signed, and revokes.
+    Registered,
+    /// A registered key in use, for everything that creates an obligation.
+    Current,
 }
 
 /// Verify `X-Notary-Key`, `X-Notary-Signature`, `X-Notary-Timestamp`, `X-Notary-Nonce`
@@ -19,28 +32,35 @@ pub async fn verify_signed_http(
     path_and_query: &str,
     body: &[u8],
     max_clock_skew_sec: u64,
-    allow_unregistered_key: bool,
+    key_use: KeyUse,
 ) -> Result<AuthenticatedRequest, ApiError> {
     let key_id = header_str(headers, "x-notary-key")?;
     let signature = header_str(headers, "x-notary-signature")?;
     let timestamp_str = header_str(headers, "x-notary-timestamp")?;
     let nonce = header_str(headers, "x-notary-nonce")?;
 
-    let ts: DateTime<Utc> = if let Ok(secs) = timestamp_str.parse::<i64>() {
-        DateTime::from_timestamp(secs, 0)
+    let ts: Timestamp = if let Ok(secs) = timestamp_str.parse::<i64>() {
+        Timestamp::from_unix(secs)
             .ok_or_else(|| ApiError::unauthorized("stale_timestamp", "Invalid unix timestamp"))?
     } else {
         timestamp_str
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .map_err(|_| ApiError::unauthorized("stale_timestamp", "Invalid ISO8601 timestamp"))?
     };
 
-    let now = Utc::now();
-    let skew = (now - ts).num_seconds().unsigned_abs();
+    let now = Timestamp::now();
+    let skew = now.seconds_since(ts).unsigned_abs();
     if skew > max_clock_skew_sec {
         return Err(ApiError::unauthorized(
             "stale_timestamp",
             format!("Timestamp skew {skew}s exceeds max {max_clock_skew_sec}s"),
+        ));
+    }
+
+    if nonce.is_empty() || nonce.len() > 128 {
+        return Err(ApiError::unauthorized(
+            "invalid_signature",
+            "X-Notary-Nonce must have 1 to 128 characters",
         ));
     }
 
@@ -55,31 +75,20 @@ pub async fn verify_signed_http(
         &signature,
     )?;
 
-    if !allow_unregistered_key {
-        let row: Option<(Option<DateTime<Utc>>,)> =
-            sqlx::query_as("SELECT revoked_at FROM keys WHERE key_id = $1")
-                .bind(&key_id)
-                .fetch_optional(pool)
-                .await?;
-        match row {
-            None => {
-                return Err(ApiError::unauthorized(
-                    "unknown_key",
-                    format!("Key {key_id} is not registered"),
-                ));
-            }
-            Some((Some(_),)) => {
-                return Err(ApiError::forbidden(
-                    "key_revoked",
-                    format!("Key {key_id} has been revoked"),
-                ));
-            }
-            Some((None,)) => {}
+    match key_state(pool, &key_id).await? {
+        None if key_use == KeyUse::Unregistered => {}
+        None => {
+            return Err(ApiError::unauthorized(
+                "unknown_key",
+                format!("Key {key_id} is not registered"),
+            ));
         }
+        Some(state) if key_use == KeyUse::Current => state.require_current(&key_id)?,
+        Some(state) => state.require_not_revoked(&key_id)?,
     }
 
     // Replay protection via used_nonces
-    let expires_at = now + chrono::Duration::seconds((max_clock_skew_sec * 2) as i64);
+    let expires_at = now + std::time::Duration::from_secs(max_clock_skew_sec * 2 + 1);
     let inserted = sqlx::query(
         "INSERT INTO used_nonces (key_id, nonce, expires_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
     )

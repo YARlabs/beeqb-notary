@@ -1,0 +1,13 @@
+{
+ "passphrase": "correct horse battery staple ключ",
+ "secret_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+ "encrypted": {
+  "kdf": "scrypt",
+  "log_n": 15,
+  "r": 8,
+  "p": 3,
+  "salt": "AAECAwQFBgcICQoLDA0ODw",
+  "nonce": "CgsMDQ4PEBESExQV",
+  "ciphertext": "MoXnmlJkFyj9Q4nJ_fglmhrNArdfaTGQwA5jtWD8OR04EdsQdv3288tfYn103-h3"
+ }
+}

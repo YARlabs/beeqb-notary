@@ -1,0 +1,58 @@
+[
+ {
+  "evidence_root": "sha256:ad52da4ea3b2a2ea5873d817da6a0777817baba206edf26140bda5828d558486",
+  "bundle": {
+   "terms": {
+    "price": "100 EUR"
+   }
+  }
+ },
+ {
+  "evidence_root": "sha256:e8c5924b5eca10209e739b60fcba53c2d369e06c7df299dd668d492f5528eb6a",
+  "bundle": {
+   "terms": {
+    "price": "100 EUR"
+   },
+   "salt": "07070707070707070707070707070707"
+  }
+ },
+ {
+  "evidence_root": "sha256:d9c6d9d219163229e835456817d2fd5e04c5283993ce7e3925a13fdaab505ff4",
+  "bundle": {
+   "terms": {
+    "b": 1.5,
+    "a": "Билет ✈"
+   },
+   "transcript_turns": [
+    {
+     "role": "user",
+     "text": "Да"
+    },
+    {
+     "role": "agent",
+     "text": "ok"
+    }
+   ],
+   "attachments": [
+    {
+     "name": "a.txt",
+     "content_type": "text/plain",
+     "data_b64": "0JTQsA=="
+    },
+    {
+     "name": "b.txt",
+     "content_type": "text/plain",
+     "data_b64": "0JTQsA=="
+    }
+   ],
+   "page_snapshots": [
+    {
+     "name": "p.html",
+     "content_type": "text/plain",
+     "data_b64": "0JTQsA=="
+    }
+   ],
+   "salt": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+  }
+ }
+]

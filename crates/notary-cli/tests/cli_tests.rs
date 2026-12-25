@@ -1,7 +1,7 @@
-use chrono::Utc;
-use notary_cli::keystore::KeyFile;
 use notary_cli::verify_files;
+use notary_core::Timestamp;
 use notary_core::jcs::{canonicalize_struct, compute_terms_hash};
+use notary_core::keyfile::KeyFile;
 use notary_core::keys::{SigningKeyPair, sign_checkpoint, sign_commitment};
 use notary_core::merkle::{MerkleTree, hash_leaf};
 use notary_core::types::{
@@ -12,18 +12,31 @@ use notary_core::types::{
 use serde_json::json;
 use tempfile::TempDir;
 
+#[path = "../../notary-server/tests/support/mod.rs"]
+mod support;
+
+async fn serve(state: &notary_server::api::AppState) -> String {
+    let app = notary_server::api::build_app(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
 #[test]
 fn cli_keystore_and_offline_verify_files() {
     let dir = TempDir::new().unwrap();
     let kf_path = dir.path().join("alice.json");
     let kf = KeyFile::generate();
-    kf.save(&kf_path).unwrap();
-    let loaded = KeyFile::load(&kf_path).unwrap();
+    kf.save(&kf_path, None).unwrap();
+    let loaded = KeyFile::load(&kf_path, || Ok(None)).unwrap();
     assert_eq!(loaded.key_id, kf.key_id);
 
     let notary = SigningKeyPair::generate();
-    let alice = loaded.signing_key().unwrap();
-    let now = Utc::now();
+    let alice = loaded.signing_key();
+    let now = Timestamp::now();
 
     let terms_hash = compute_terms_hash(&[3u8; 16], &json!({"ok": true})).unwrap();
     let commitment = CommitmentPayload {
@@ -143,9 +156,9 @@ fn cli_binary_keys_generate_and_verify_e2e() {
 
     // Create signed receipt + commitment and verify via `notary verify`
     let notary = SigningKeyPair::generate();
-    let loaded = KeyFile::load(&kf_path).unwrap();
-    let alice = loaded.signing_key().unwrap();
-    let now = Utc::now();
+    let loaded = KeyFile::load(&kf_path, || Ok(None)).unwrap();
+    let alice = loaded.signing_key();
+    let now = Timestamp::now();
     let terms_hash = compute_terms_hash(&[9u8; 16], &json!({"e2e": true})).unwrap();
     let commitment = CommitmentPayload {
         version: PROTOCOL_VERSION,
@@ -238,53 +251,14 @@ fn cli_binary_keys_generate_and_verify_e2e() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_binary_live_server_full_flow() {
     use notary_core::types::WellKnownNotary;
-    use notary_server::api::build_app;
-    use notary_server::config::ServerConfig;
     use notary_server::init_state;
-    use sqlx::postgres::PgPoolOptions;
 
-    const ADMIN_DB_URL: &str = "postgres://notary:notary@127.0.0.1:5433/notary";
-    let db_name = format!("notary_cli_e2e_{}", uuid::Uuid::new_v4().simple());
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(ADMIN_DB_URL)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {db_name}"))
-        .execute(&admin_pool)
-        .await
-        .unwrap();
+    let db = support::TestDb::new().await;
 
     let dir = TempDir::new().unwrap();
-    let config = ServerConfig {
-        notary_id: "notary.cli.e2e".into(),
-        bind_addr: "127.0.0.1:0".into(),
-        database_url: format!("postgres://notary:notary@127.0.0.1:5433/{db_name}"),
-        log_dir: dir.path().join("log"),
-        evidence_dir: dir.path().join("evidence"),
-        evidence_s3_uri: None,
-        kms_key_id: None,
-        kms_endpoint: None,
-        kms_pubkey: None,
-        dev_signing_key: None,
-        admin_token: None,
-        cleanup_interval_sec: 300,
-        checkpoint_interval_ms: 1000,
-        default_storage_mode: StorageMode::Sealed,
-        max_clock_skew_sec: 120,
-        tsa_url: None,
-        rate_limit_per_min: 1000,
-        webhook_allow_private: false,
-        federation_sync_interval_sec: 0,
-    };
+    let config = db.config("notary.cli.e2e", dir.path());
     let state = init_state(config).await.unwrap();
-    let app = build_app(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    let server_url = format!("http://{addr}");
+    let server_url = serve(&state).await;
 
     let bin = env!("CARGO_BIN_EXE_notary");
     let principal_kf = dir.path().join("principal.json");
@@ -362,6 +336,16 @@ async fn cli_binary_live_server_full_flow() {
         m_out.to_str().unwrap().into(),
     ]);
     let mid = m_val["mandate_id"].as_str().unwrap().to_string();
+    let as_key = |kf: &std::path::Path, args: &[&str]| {
+        let base = ["--server", &server_url, "--key-file", kf.to_str().unwrap()];
+        run_cli(base.iter().chain(args).map(|s| s.to_string()).collect())
+    };
+    assert!(as_key(&agent_kf, &["mandates", "list"])["mandates"][0]["accepted_at"].is_null());
+    as_key(&agent_kf, &["mandates", "accept", &mid]);
+    let accepted = as_key(&principal_kf, &["mandates", "list"])["mandates"].clone();
+    assert!(accepted[0]["accepted_at"].is_string());
+    let meta_p = dir.path().join("meta.json");
+    std::fs::write(&meta_p, r#"{"schema":"api/v1"}"#).unwrap();
 
     // 3. commit + event + offline verify
     let terms_p = dir.path().join("terms.json");
@@ -397,6 +381,10 @@ async fn cli_binary_live_server_full_flow() {
         mid.clone(),
         "--amount".into(),
         "100".into(),
+        "--meta".into(),
+        meta_p.to_str().unwrap().into(),
+        "--valid-until".into(),
+        "2099-01-01T00:00:00Z".into(),
         "--out-commitment".into(),
         out_c.to_str().unwrap().into(),
         "--out-receipt".into(),
@@ -432,7 +420,7 @@ async fn cli_binary_live_server_full_flow() {
     let wk_p = dir.path().join("wk.json");
     std::fs::write(&wk_p, serde_json::to_string(&wk).unwrap()).unwrap();
     let m_arr_p = dir.path().join("mandates.json");
-    std::fs::write(&m_arr_p, serde_json::to_string(&vec![m_val]).unwrap()).unwrap();
+    std::fs::write(&m_arr_p, accepted.to_string()).unwrap();
 
     let ver_val = run_cli(vec![
         "verify".into(),
@@ -449,6 +437,7 @@ async fn cli_binary_live_server_full_flow() {
     assert_eq!(ver_val["commitment_id"], cid);
     assert_eq!(ver_val["notary_key_pinned"], true);
     assert_eq!(ver_val["terms_verified"], true);
+    assert!(ver_val.get("warnings").is_none(), "{ver_val}");
 
     // 4. mandates revoke, keys rotate, keys revoke
     let m_rev = run_cli(vec![
@@ -462,21 +451,28 @@ async fn cli_binary_live_server_full_flow() {
     ]);
     assert!(m_rev.get("revoked_at").is_some());
 
-    let rot_val = run_cli(vec![
-        "--server".into(),
-        server_url.clone(),
-        "--key-file".into(),
-        agent_kf.to_str().unwrap().into(),
-        "keys".into(),
-        "rotate".into(),
-        "--new-key-file".into(),
-        rotated_kf.to_str().unwrap().into(),
-    ]);
-    assert_eq!(rot_val["old_key_id"], a_kid);
+    // Another key is rotated: the server ties an agent key to its mandates.
+    let old_kf = dir.path().join("old.json");
+    let old = as_key(&old_kf, &["keys", "generate"]);
+    as_key(&old_kf, &["keys", "register"]);
+    let to = [
+        "keys",
+        "rotate",
+        "--new-key-file",
+        rotated_kf.to_str().unwrap(),
+    ];
+    let rot_val = as_key(&old_kf, &to);
+    assert_eq!(rot_val["old_key_id"], old["key_id"]);
+    // A key file is never overwritten.
+    let again = std::process::Command::new(bin)
+        .args(["--key-file", old_kf.to_str().unwrap(), "keys", "generate"])
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
 
     let k_rev = run_cli(vec![
         "--server".into(),
-        server_url,
+        server_url.clone(),
         "--key-file".into(),
         principal_kf.to_str().unwrap().into(),
         "keys".into(),
@@ -484,66 +480,23 @@ async fn cli_binary_live_server_full_flow() {
     ]);
     assert_eq!(k_rev["key_id"], p_kid);
 
-    state.pool.close().await;
-    let _ = sqlx::query(&format!(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}'"
-    ))
-    .execute(&admin_pool)
-    .await;
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name}"))
-        .execute(&admin_pool)
-        .await;
+    drop(db);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_witness_runner_and_quorum_verify_e2e() {
-    use notary_server::api::build_app;
     use notary_server::config::ServerConfig;
     use notary_server::init_state;
-    use sqlx::postgres::PgPoolOptions;
 
-    const ADMIN_DB_URL: &str = "postgres://notary:notary@127.0.0.1:5433/notary";
-    let db_name = format!("notary_cli_wit_{}", uuid::Uuid::new_v4().simple());
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(ADMIN_DB_URL)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {db_name}"))
-        .execute(&admin_pool)
-        .await
-        .unwrap();
+    let db = support::TestDb::new().await;
 
     let dir = TempDir::new().unwrap();
     let config = ServerConfig {
-        notary_id: "notary.cli.wit".into(),
-        bind_addr: "127.0.0.1:0".into(),
-        database_url: format!("postgres://notary:notary@127.0.0.1:5433/{db_name}"),
-        log_dir: dir.path().join("log"),
-        evidence_dir: dir.path().join("evidence"),
-        evidence_s3_uri: None,
-        kms_key_id: None,
-        kms_endpoint: None,
-        kms_pubkey: None,
-        dev_signing_key: None,
         admin_token: Some("cli-wit-admin".into()),
-        cleanup_interval_sec: 300,
-        checkpoint_interval_ms: 1000,
-        default_storage_mode: StorageMode::Sealed,
-        max_clock_skew_sec: 120,
-        tsa_url: None,
-        rate_limit_per_min: 1000,
-        webhook_allow_private: false,
-        federation_sync_interval_sec: 0,
+        ..db.config("notary.cli.wit", dir.path())
     };
     let state = init_state(config).await.unwrap();
-    let app = build_app(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    let server_url = format!("http://{addr}");
+    let server_url = serve(&state).await;
     let bin = env!("CARGO_BIN_EXE_notary");
 
     let run_cli = |args: Vec<String>| -> serde_json::Value {
@@ -715,7 +668,7 @@ async fn cli_witness_runner_and_quorum_verify_e2e() {
 
     // Fetch cosigned receipt for cid2 and verify offline with --witnesses --min-witnesses 1
     let client = notary_cli::client::NotaryHttpClient::new(&server_url);
-    let alice_sig_key = KeyFile::load(&alice_kf).unwrap().signing_key().unwrap();
+    let alice_sig_key = KeyFile::load(&alice_kf, || Ok(None)).unwrap().signing_key();
     let (st, rec2_cosigned) = client
         .signed_json(
             &alice_sig_key,
@@ -742,13 +695,139 @@ async fn cli_witness_runner_and_quorum_verify_e2e() {
     ]);
     assert_eq!(ver["verified_witnesses"], json!(["cli-w1"]));
 
-    state.pool.close().await;
-    let _ = sqlx::query(&format!(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}'"
-    ))
-    .execute(&admin_pool)
-    .await;
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name}"))
-        .execute(&admin_pool)
-        .await;
+    drop(db);
+}
+
+/// Evidence that no single holder can read: both parties and an arbiter, with encrypted keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn escrowed_evidence_and_encrypted_keys_e2e() {
+    let dir = TempDir::new().unwrap();
+    let db = support::TestDb::new().await;
+    let config = db.config("notary.escrow.test", dir.path());
+    let state = notary_server::init_state(config).await.unwrap();
+    let url = serve(&state).await;
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let run = |who: &str, passphrase: Option<&str>, args: &[&str]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_notary"));
+        cmd.args(["--server", &url, "--key-file", &path(who)])
+            .args(args);
+        cmd.env_remove("NOTARY_KEY_PASSPHRASE");
+        if let Some(p) = passphrase {
+            cmd.env("NOTARY_KEY_PASSPHRASE", p);
+        }
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        (
+            out.status.success(),
+            text,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let pass = Some("correct horse");
+    let mut keys = Vec::new();
+    for who in ["alice", "bob", "arbiter"] {
+        let (ok, out, err) = run(who, pass, &["keys", "generate"]);
+        assert!(ok, "{err}");
+        keys.push(serde_json::from_str::<serde_json::Value>(&out).unwrap());
+        assert!(!run(who, None, &["keys", "register"]).0);
+        let (ok, _, err) = run(who, pass, &["keys", "register"]);
+        assert!(ok, "{err}");
+    }
+    let raw = std::fs::read_to_string(path("alice")).unwrap();
+    assert!(raw.contains("ciphertext") && !raw.contains("secret_hex"));
+    let key_id = |i: usize| keys[i]["key_id"].as_str().unwrap().to_string();
+    let write =
+        |name: &str, v: serde_json::Value| std::fs::write(path(name), v.to_string()).unwrap();
+    write("terms", json!({ "item": "car" }));
+    write("bundle", json!({ "terms": { "item": "car" } }));
+    let party = |i: usize| json!({ "key_id": key_id(i), "role": "party", "must_sign": true });
+    write("parties", json!([party(0), party(1)]));
+    write("two", json!(keys[..2]));
+    write("three", json!(keys));
+    let commit = |recipients: &str| {
+        run(
+            "alice",
+            pass,
+            &[
+                "commit",
+                "--kind",
+                "bilateral",
+                "--storage-mode",
+                "escrowed",
+                "--terms",
+                &path("terms"),
+                "--parties",
+                &path("parties"),
+                "--evidence",
+                &path("bundle"),
+                "--recipients",
+                &path(recipients),
+                "--out-terms-proof",
+                &path("proof"),
+                "--out-commitment",
+                &path("commitment"),
+            ],
+        )
+    };
+    // Without a bundle nothing would be stored, though the commitment would promise it.
+    for mode in ["sealed", "escrowed"] {
+        let (ok, _, err) = run(
+            "alice",
+            pass,
+            &[
+                "commit",
+                "--kind",
+                "bilateral",
+                "--storage-mode",
+                mode,
+                "--terms",
+                &path("terms"),
+                "--parties",
+                &path("parties"),
+                "--out-terms-proof",
+                &path("proof"),
+            ],
+        );
+        assert!(!ok && err.contains("--evidence"), "{err}");
+        assert!(!std::path::Path::new(&path("proof")).exists());
+    }
+    assert!(!commit("two").0);
+    let (ok, _, err) = commit("three");
+    assert!(ok, "{err}");
+    let commitment: CommitmentPayload =
+        serde_json::from_str(&std::fs::read_to_string(path("commitment")).unwrap()).unwrap();
+    let root = commitment.evidence_root.clone().unwrap();
+    let id = commitment.commitment_id().unwrap();
+    let (ok, out, err) = run("bob", pass, &["list", "--status", "pending"]);
+    assert!(ok, "{err}");
+    let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(listed["commitments"][0]["commitment_id"], id);
+    assert!(run("bob", pass, &["show", &id]).0);
+    assert!(run("bob", pass, &["receipt", &id]).0);
+    // Bob refuses. The arbiter helps Alice, and the share is of no use to Bob.
+    let (ok, _, err) = run("alice", pass, &["evidence", "open", &root]);
+    assert!(!ok && err.contains("second holder"), "{err}");
+    let release = [
+        "evidence",
+        "release",
+        &root,
+        "--to",
+        &key_id(0),
+        "--out",
+        &path("share"),
+    ];
+    let (ok, _, err) = run("arbiter", pass, &release);
+    assert!(ok, "{err}");
+    let open = ["evidence", "open", &root, "--share", &path("share")];
+    let (ok, out, err) = run("alice", pass, &open);
+    assert!(ok, "{err}");
+    let opened: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(opened["terms"], json!({ "item": "car" }));
+    assert!(!run("bob", pass, &open).0);
+
+    // An existing file is encrypted in place.
+    assert!(run("plain", None, &["keys", "generate"]).0);
+    assert!(run("plain", pass, &["keys", "encrypt"]).0);
+    assert!(run("plain", pass, &["keys", "register"]).0);
+    assert!(!run("plain", None, &["keys", "register"]).0);
 }

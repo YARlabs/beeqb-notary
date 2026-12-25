@@ -1,18 +1,21 @@
-use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
-use notary_core::envelope::{Recipient, seal_evidence};
+use notary_core::Timestamp;
+use notary_core::envelope::{Recipient, escrow_evidence, seal_evidence};
 use notary_core::jcs::compute_terms_hash;
-use notary_core::keys::{SigningKeyPair, sign_commitment, sign_event, sign_http_request};
+use notary_core::keyfile::{KeyFile, passphrase_from_env};
+use notary_core::keys::{
+    SigningKeyPair, sign_commitment, sign_event, sign_http_request, sign_mandate_acceptance,
+};
 use notary_core::merkle::{DisclosureProof, EvidenceAttachment, EvidenceBundle};
 use notary_core::types::{
-    CommitmentKind, CommitmentPayload, EventType, MoneyAmount, NotaryPublicKeyInfo,
-    PROTOCOL_VERSION, Party, Receipt, SignedBy, SignedMandate, StorageMode, TrustedWitness,
-    WellKnownNotary,
+    CommitmentKind, CommitmentPayload, CommitmentStatus, EventType, MoneyAmount,
+    NotaryPublicKeyInfo, PROTOCOL_VERSION, Party, Receipt, SignedBy, SignedMandate, StorageMode,
+    TrustedWitness, WellKnownNotary,
 };
-use notary_core::{WitnessPolicy, verify_with_witnesses};
+use notary_core::{VerifyOptions, WitnessPolicy, verify_with_options};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,12 +31,6 @@ pub struct McpConfig {
     pub mandate_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct KeyFileJson {
-    enc_pubkey: String,
-    signing_secret_hex: String,
-}
-
 impl McpConfig {
     pub fn from_key_file(
         key_file: &Path,
@@ -42,16 +39,10 @@ impl McpConfig {
         principal_enc_pubkey: Option<String>,
         mandate_id: Option<String>,
     ) -> Result<Self> {
-        let raw = fs::read_to_string(key_file)
-            .with_context(|| format!("read agent key file {}", key_file.display()))?;
-        let kf: KeyFileJson = serde_json::from_str(&raw)?;
-        let bytes = hex::decode(&kf.signing_secret_hex)?;
-        let arr: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("signing secret must be 32 bytes"))?;
+        let kf = KeyFile::load(key_file, passphrase_from_env)?;
         Ok(Self {
             server_url: server_url.into().trim_end_matches('/').to_string(),
-            agent_signing_key: SigningKeyPair::from_bytes(&arr),
+            agent_signing_key: kf.signing_key(),
             agent_enc_pubkey: kf.enc_pubkey,
             principal_key_id,
             principal_enc_pubkey,
@@ -88,7 +79,11 @@ impl McpServer {
     pub fn new(config: McpConfig) -> Self {
         Self {
             config,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(120))
+                .build()
+                .expect("an HTTP client"),
         }
     }
 
@@ -98,8 +93,9 @@ impl McpServer {
             "initialize" => Ok(json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "notary-mcp", "version": "0.1.0" }
+                "serverInfo": { "name": "notary-mcp", "version": env!("CARGO_PKG_VERSION") }
             })),
+            "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
             "tools/call" => {
                 let name = req
@@ -155,7 +151,7 @@ impl McpServer {
             Some(v) => serde_json::to_vec(v)?,
             None => Vec::new(),
         };
-        let ts = Utc::now().timestamp().to_string();
+        let ts = Timestamp::now().unix().to_string();
         let nonce = uuid::Uuid::new_v4().to_string();
         let body_hash = hex::encode(Sha256::digest(&body_bytes));
         let sig = sign_http_request(
@@ -182,7 +178,9 @@ impl McpServer {
         }
         let resp = req.send().await?;
         let status = resp.status().as_u16();
-        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        // A proxy in front of the server may answer with something other than JSON.
+        let text = resp.text().await?;
+        let val = serde_json::from_str(&text).unwrap_or(Value::String(text));
         Ok((status, val))
     }
 
@@ -190,6 +188,7 @@ impl McpServer {
         match name {
             "notary_prepare_commitment" => self.tool_prepare_commitment(args).await,
             "notary_sign_or_propose" => self.tool_sign_or_propose(args).await,
+            "notary_list" => self.tool_list(args).await,
             "notary_status" => self.tool_status(args).await,
             "notary_receipt" => self.tool_receipt(args).await,
             "notary_chain" => self.tool_chain(args).await,
@@ -219,7 +218,19 @@ impl McpServer {
             serde_json::from_value(args.get("attachments").cloned().unwrap_or(json!([])))?;
         let page_snapshots: Vec<EvidenceAttachment> =
             serde_json::from_value(args.get("page_snapshots").cloned().unwrap_or(json!([])))?;
-        let meta = args.get("meta").cloned();
+        let mut meta = args.get("meta").cloned().filter(|v| !v.is_null());
+        if let Some(amount) = args.get("amount").filter(|v| !v.is_null()) {
+            let amount: MoneyAmount = serde_json::from_value(amount.clone()).context(
+                "'amount' must look like {\"currency\": \"EUR\", \"value\": \"120.00\"}",
+            )?;
+            let fields = meta.get_or_insert_with(|| json!({}));
+            let fields = fields
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("'meta' must be an object"))?;
+            fields.insert("amount".into(), serde_json::to_value(amount)?);
+        }
+        let quorum: Option<u32> = optional(&args, "quorum")?;
+        let valid_until: Option<Timestamp> = optional(&args, "valid_until")?;
         let prev = args
             .get("prev")
             .and_then(|v| v.as_str())
@@ -243,9 +254,12 @@ impl McpServer {
             StorageMode::Sealed | StorageMode::Escrowed => {
                 let mut recipients: Vec<Recipient> =
                     serde_json::from_value(args.get("recipients").cloned().unwrap_or(json!([])))?;
+                // Three holders are named for escrow, and nobody is added: whoever got a second
+                // share could open it alone.
+                let escrowed = storage_mode == StorageMode::Escrowed;
                 // Always include agent's own encryption key if not present
                 let agent_kid = self.config.agent_signing_key.key_id();
-                if !recipients.iter().any(|r| r.key_id == agent_kid) {
+                if !escrowed && !recipients.iter().any(|r| r.key_id == agent_kid) {
                     recipients.push(Recipient {
                         key_id: agent_kid,
                         enc_pubkey: self.config.agent_enc_pubkey.clone(),
@@ -255,19 +269,26 @@ impl McpServer {
                 if let (Some(pkid), Some(penc)) = (
                     &self.config.principal_key_id,
                     &self.config.principal_enc_pubkey,
-                ) && !recipients.iter().any(|r| &r.key_id == pkid)
+                ) && !escrowed
+                    && !recipients.iter().any(|r| &r.key_id == pkid)
                 {
                     recipients.push(Recipient {
                         key_id: pkid.clone(),
                         enc_pubkey: penc.clone(),
                     });
                 }
-                let env = seal_evidence(
-                    &serde_json::to_vec(&bundle)?,
-                    &evidence_root,
-                    &recipients,
-                    self.config.principal_key_id.as_deref(),
-                )?;
+                let principal = self.config.principal_key_id.as_deref();
+                let plaintext = serde_json::to_vec(&bundle)?;
+                let env = if escrowed {
+                    if let Some(p) = principal
+                        && !recipients.iter().any(|r| r.key_id == p)
+                    {
+                        bail!("the principal {p} must be one of the three recipients");
+                    }
+                    escrow_evidence(&plaintext, &evidence_root, &recipients)?
+                } else {
+                    seal_evidence(&plaintext, &evidence_root, &recipients, principal)?
+                };
                 let put_body = json!({
                     "storage_mode": storage_mode,
                     "envelope": env,
@@ -309,9 +330,9 @@ impl McpServer {
             evidence_root: Some(evidence_root.clone()),
             storage_mode,
             parties,
-            quorum: None,
+            quorum,
             prev,
-            valid_until: None,
+            valid_until,
             meta,
         };
         let commitment_id = commitment.commitment_id()?;
@@ -353,13 +374,6 @@ impl McpServer {
         } else {
             SignedBy::Human
         };
-        let amount: Option<MoneyAmount> = args
-            .get("amount")
-            .cloned()
-            .filter(|v| !v.is_null())
-            .map(serde_json::from_value)
-            .transpose()?;
-
         let is_existing = args
             .get("existing")
             .and_then(|v| v.as_bool())
@@ -372,7 +386,6 @@ impl McpServer {
                     "signature": sig,
                     "signed_by": signed_by,
                     "mandate_id": mandate_id,
-                    "amount": amount,
                 }),
             )
         } else {
@@ -383,21 +396,24 @@ impl McpServer {
                     "signature": sig,
                     "signed_by": signed_by,
                     "mandate_id": mandate_id,
-                    "amount": amount,
                 }),
             )
         };
 
-        let (st, val) = self.signed_http("POST", &path, Some(&body)).await?;
-        if st == 422 {
-            let code = val
-                .pointer("/error/code")
-                .and_then(|v| v.as_str())
-                .unwrap_or("needs_human");
+        let (mut st, mut val) = self.signed_http("POST", &path, Some(&body)).await?;
+        if error_code(&val) == "mandate_not_accepted"
+            && let Some(id) = &mandate_id
+            && self.accept_mandate(id).await?
+        {
+            (st, val) = self.signed_http("POST", &path, Some(&body)).await?;
+        }
+        // Only this answer waits for the principal. Others, such as `mandate_exceeded`, are
+        // final, and an agent told to wait for a human would wait forever.
+        if error_code(&val) == "needs_human" {
             return Ok(json!({
                 "status": "pending_human_approval",
                 "action_required": "needs_human",
-                "code": code,
+                "code": "needs_human",
                 "commitment_id": cid,
                 "mandate_id": mandate_id,
                 "details": val.pointer("/error/details").cloned().unwrap_or(json!({})),
@@ -406,6 +422,57 @@ impl McpServer {
         }
         if !(200..300).contains(&st) {
             bail!("notary server error ({st}): {val}");
+        }
+        Ok(val)
+    }
+
+    /// Accept a mandate for this agent key, if its operator configured it: by its ID, or by the
+    /// principal it comes from. The model cannot bind the key to anybody else.
+    async fn accept_mandate(&self, mandate_id: &str) -> Result<bool> {
+        let (st, val) = self.signed_http("GET", "/v1/mandates", None).await?;
+        if st != 200 {
+            return Ok(false);
+        }
+        let listed = val["mandates"].as_array().cloned().unwrap_or_default();
+        let mandates: Vec<SignedMandate> = listed
+            .into_iter()
+            .map(|item| serde_json::from_value(item["mandate"].clone()))
+            .collect::<Result<_, _>>()?;
+        let key = &self.config.agent_signing_key;
+        let trusted = mandates.iter().any(|m| {
+            m.mandate_id == mandate_id
+                && m.payload.agent == key.key_id()
+                && m.verify_principal().is_ok()
+                && match &self.config.principal_key_id {
+                    Some(principal) => *principal == m.payload.principal,
+                    None => self.config.mandate_id.as_deref() == Some(mandate_id),
+                }
+        });
+        if !trusted {
+            return Ok(false);
+        }
+        let body = json!({ "signature": sign_mandate_acceptance(key, mandate_id) });
+        let path = format!("/v1/mandates/{mandate_id}/accept");
+        let (st, val) = self.signed_http("POST", &path, Some(&body)).await?;
+        if !(200..300).contains(&st) {
+            bail!("cannot accept mandate {mandate_id} ({st}): {val}");
+        }
+        Ok(true)
+    }
+
+    async fn tool_list(&self, args: Value) -> Result<Value> {
+        let limit = optional::<u32>(&args, "limit")?.unwrap_or(20);
+        let mut path = format!("/v1/commitments?limit={limit}");
+        if let Some(status) = optional::<CommitmentStatus>(&args, "status")? {
+            let name = serde_json::to_value(status)?;
+            path += &format!("&status={}", name.as_str().unwrap_or_default());
+        }
+        if let Some(before) = optional::<u64>(&args, "before")? {
+            path += &format!("&before={before}");
+        }
+        let (st, val) = self.signed_http("GET", &path, None).await?;
+        if !(200..300).contains(&st) {
+            bail!("list failed ({st}): {val}");
         }
         Ok(val)
     }
@@ -538,13 +605,16 @@ impl McpServer {
                 min_witnesses,
             });
 
-        let report = verify_with_witnesses(
+        let report = verify_with_options(
             &receipt,
             &commitment,
             &notary_keys,
             &mandates,
             disclosure.as_ref(),
-            witness_policy.as_ref(),
+            &VerifyOptions {
+                witness_policy,
+                allow_incomplete: args.get("allow_incomplete") == Some(&json!(true)),
+            },
         )?;
         let mut out = serde_json::to_value(report)?;
         out["notary_key_source"] = json!(key_source);
@@ -568,99 +638,19 @@ impl McpServer {
     }
 }
 
+fn error_code(val: &Value) -> &str {
+    val.pointer("/error/code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn optional<T: serde::de::DeserializeOwned>(args: &Value, name: &str) -> Result<Option<T>> {
+    let value = args.get(name).cloned().unwrap_or(Value::Null);
+    serde_json::from_value(value).with_context(|| format!("invalid '{name}'"))
+}
+
+/// Shared with the Node server, so that both offer the same tools.
 pub fn tool_definitions() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "notary_prepare_commitment",
-            "description": "Canonicalize terms, compute terms_hash and evidence_root, seal evidence via HPKE (including principal), upload to Notary before signing, and return prepared commitment plus terms_proof (salt) that the principal must keep.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["kind", "terms", "parties"],
-                "properties": {
-                    "kind": { "type": "string", "enum": ["unilateral", "bilateral", "multilateral", "purchase"] },
-                    "terms": { "type": "object" },
-                    "parties": { "type": "array" },
-                    "storage_mode": { "type": "string", "enum": ["sealed", "self", "escrowed", "public"] },
-                    "transcript_turns": { "type": "array" },
-                    "attachments": { "type": "array" },
-                    "page_snapshots": { "type": "array" },
-                    "recipients": { "type": "array" },
-                    "prev": { "type": "string", "description": "Optional commitment_id of the active commitment being amended" },
-                    "meta": { "type": "object" }
-                }
-            }
-        }),
-        json!({
-            "name": "notary_sign_or_propose",
-            "description": "Sign commitment with local agent key under mandate; returns needs_human escalation payload if confirm.above is exceeded.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["commitment"],
-                "properties": {
-                    "commitment": { "type": "object" },
-                    "mandate_id": { "type": "string" },
-                    "amount": { "type": "object" },
-                    "existing": { "type": "boolean" }
-                }
-            }
-        }),
-        json!({
-            "name": "notary_status",
-            "description": "Fetch current status, parties, and events for a commitment.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["commitment_id"],
-                "properties": { "commitment_id": { "type": "string" } }
-            }
-        }),
-        json!({
-            "name": "notary_receipt",
-            "description": "Fetch the latest cryptographic receipt for a commitment.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["commitment_id"],
-                "properties": { "commitment_id": { "type": "string" } }
-            }
-        }),
-        json!({
-            "name": "notary_chain",
-            "description": "Fetch the full amendment chain (root -> head -> pending_amendments) for a commitment.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["commitment_id"],
-                "properties": { "commitment_id": { "type": "string" } }
-            }
-        }),
-        json!({
-            "name": "notary_record_event",
-            "description": "Sign and record a lifecycle event (fulfilled, disputed, settled, revoke).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["commitment_id", "event_type"],
-                "properties": {
-                    "commitment_id": { "type": "string" },
-                    "event_type": { "type": "string", "enum": ["fulfilled", "disputed", "settled", "revoke"] },
-                    "payload_hash": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "notary_verify",
-            "description": "Offline cryptographic verification of a Notary receipt against commitment and optional mandates/disclosure proof.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["receipt", "commitment"],
-                "properties": {
-                    "receipt": { "type": "object" },
-                    "commitment": { "type": "object" },
-                    "well_known": { "type": "object", "description": "Notary discovery document; fetched from the configured server when omitted" },
-                    "mandates": { "type": "array" },
-                    "disclosure": { "type": "object" },
-                    "witnesses": { "type": "array", "description": "Optional trusted witness allowlist entries ({ witness_id, pubkey, active? })" },
-                    "min_witnesses": { "type": "integer", "description": "Minimum number of valid trusted witness cosignatures required" },
-                    "terms_proof": { "type": "object", "description": "{ terms, salt } to check against terms_hash" }
-                }
-            }
-        }),
-    ]
+    serde_json::from_str(include_str!("../../../mcp/notary-mcp/src/tools.json"))
+        .expect("tools.json is valid")
 }

@@ -5,17 +5,21 @@ use anyhow::Result;
 use notary_mcp::{JsonRpcRequest, McpConfig, McpServer};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// An empty variable is an unset one: that is what compose files make of a missing value.
+fn setting(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let key_file = PathBuf::from(
-        env::var("NOTARY_MCP_KEY_FILE")
-            .map_err(|_| anyhow::anyhow!("NOTARY_MCP_KEY_FILE env var is required"))?,
+        setting("NOTARY_MCP_KEY_FILE")
+            .ok_or_else(|| anyhow::anyhow!("NOTARY_MCP_KEY_FILE env var is required"))?,
     );
-    let server_url =
-        env::var("NOTARY_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
-    let principal_key_id = env::var("NOTARY_PRINCIPAL_KEY_ID").ok();
-    let principal_enc_pubkey = env::var("NOTARY_PRINCIPAL_ENC_PUBKEY").ok();
-    let mandate_id = env::var("NOTARY_MANDATE_ID").ok();
+    let server_url = setting("NOTARY_SERVER_URL").unwrap_or_else(|| "http://127.0.0.1:8080".into());
+    let principal_key_id = setting("NOTARY_PRINCIPAL_KEY_ID");
+    let principal_enc_pubkey = setting("NOTARY_PRINCIPAL_ENC_PUBKEY");
+    let mandate_id = setting("NOTARY_MANDATE_ID");
 
     let config = McpConfig::from_key_file(
         &key_file,
@@ -49,6 +53,10 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
+        // A notification gets no answer.
+        if req.id.is_none() {
+            continue;
+        }
         let resp = server.handle_request(req).await;
         stdout
             .write_all(serde_json::to_string(&resp)?.as_bytes())

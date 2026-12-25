@@ -1,6 +1,6 @@
 {
   "name": "notary-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-dependency Model Context Protocol (MCP) server for beeqb notary (https://beeqb.com) — cryptographic notarization, HPKE evidence sealing, mandates, and offline receipt verification.",
   "type": "module",
   "bin": {
@@ -33,6 +33,6 @@
   },
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   }
 }

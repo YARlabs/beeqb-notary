@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -102,7 +102,7 @@ pub struct CommitmentPayload {
     #[serde(default)]
     pub prev: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }
@@ -118,6 +118,59 @@ impl CommitmentPayload {
     pub fn parties_hash(&self) -> Result<String, CoreError> {
         let jcs = canonicalize_struct(&self.parties)?;
         Ok(sha256_prefixed(jcs.as_bytes()))
+    }
+
+    /// `meta.schema`, matched against `scope.schemas` of a mandate.
+    pub fn schema(&self) -> Option<&str> {
+        self.meta.as_ref()?.get("schema")?.as_str()
+    }
+
+    /// The amount the parties commit to: `meta.amount = {"currency": "EUR", "value": "120.00"}`.
+    ///
+    /// It is part of `commitment_id`, so every signature covers it. An amount declared anywhere
+    /// else (next to the signature in a request) binds nobody.
+    pub fn declared_amount(&self) -> Result<Option<MoneyAmount>, CoreError> {
+        let Some(raw) = self.meta.as_ref().and_then(|m| m.get("amount")) else {
+            return Ok(None);
+        };
+        let field = |name: &str| {
+            raw.get(name).and_then(Value::as_str).ok_or_else(|| {
+                CoreError::InvalidCommitment(format!(
+                    "meta.amount.{name} must be a string, e.g. {{\"currency\":\"EUR\",\"value\":\"120.00\"}}"
+                ))
+            })
+        };
+        let currency = field("currency")?.to_string();
+        let value: Decimal = field("value")?.parse().map_err(|e| {
+            CoreError::InvalidCommitment(format!("meta.amount.value is not a decimal number: {e}"))
+        })?;
+        if currency.is_empty() || value.is_sign_negative() {
+            return Err(CoreError::InvalidCommitment(
+                "meta.amount needs a currency and a value that is not negative".into(),
+            ));
+        }
+        Ok(Some(MoneyAmount { currency, value }))
+    }
+
+    /// Parties whose signature is still needed before the commitment is in force. Empty means
+    /// it is fully signed. With a quorum (or no required party) any unsigned party can fill it.
+    pub fn missing_signatures<S: AsRef<str>>(&self, signed: &[S]) -> Vec<String> {
+        let has = |p: &&Party| signed.iter().any(|s| s.as_ref() == p.key_id);
+        let count = self.parties.iter().filter(has).count();
+        let enough_of_any = match (self.kind, self.quorum) {
+            (CommitmentKind::Multilateral, Some(q)) => Some(q.max(1) as usize),
+            _ if !self.parties.iter().any(|p| p.must_sign) => Some(1),
+            _ => None,
+        };
+        let candidates = self.parties.iter().filter(|p| !has(p));
+        match enough_of_any {
+            Some(needed) if count >= needed => Vec::new(),
+            Some(_) => candidates.map(|p| p.key_id.clone()).collect(),
+            None => candidates
+                .filter(|p| p.must_sign)
+                .map(|p| p.key_id.clone())
+                .collect(),
+        }
     }
 }
 
@@ -167,8 +220,8 @@ pub struct MandatePayload {
     pub limits: MandateLimits,
     #[serde(default)]
     pub confirm: MandateConfirm,
-    pub valid_from: DateTime<Utc>,
-    pub valid_until: DateTime<Utc>,
+    pub valid_from: Timestamp,
+    pub valid_until: Timestamp,
 }
 
 impl MandatePayload {
@@ -185,6 +238,9 @@ pub struct SignedMandate {
     #[serde(flatten)]
     pub payload: MandatePayload,
     pub signature: String,
+    /// The agent's acceptance (`NOTARY-v1/mandate-accept`). A mandate has no effect without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,7 +263,7 @@ pub struct PartySignatureRecord {
     pub attested_by: Option<String>,
     #[serde(default)]
     pub identity_level: IdentityLevel,
-    pub signed_at: DateTime<Utc>,
+    pub signed_at: Timestamp,
 }
 
 fn default_true() -> bool {
@@ -218,7 +274,7 @@ fn default_true() -> bool {
 pub struct WitnessCosignature {
     pub witness_id: String,
     pub witness_key_id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub signature: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub c2sp_signature: Option<String>,
@@ -238,7 +294,7 @@ pub struct TrustedWitness {
 pub struct TimestampAnchor {
     pub kind: String,
     pub authority: String,
-    pub anchored_at: DateTime<Utc>,
+    pub anchored_at: Timestamp,
     pub token_b64: String,
 }
 
@@ -250,7 +306,7 @@ pub struct CheckpointPayload {
     pub notary_key_id: String,
     pub tree_size: u64,
     pub root_hash: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,9 +325,9 @@ pub struct NotaryPublicKeyInfo {
     pub notary_key_id: String,
     pub pubkey: String,
     pub active: bool,
-    pub valid_from: DateTime<Utc>,
+    pub valid_from: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rotated_at: Option<DateTime<Utc>>,
+    pub rotated_at: Option<Timestamp>,
 }
 
 /// Every entry appended to the RFC 9162 Merkle log. JCS-serialized as the Merkle leaf data.
@@ -285,7 +341,7 @@ pub enum LogEntryPayload {
         enc_pubkey: Option<String>,
         identity_level: IdentityLevel,
         attested_by: Option<String>,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
     KeyRotated {
         version: u32,
@@ -294,32 +350,43 @@ pub enum LogEntryPayload {
         new_pubkey: String,
         new_enc_pubkey: Option<String>,
         signature: String,
-        timestamp: DateTime<Utc>,
+        /// Signature of the new key: whoever rotates must hold both keys.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_key_signature: Option<String>,
+        timestamp: Timestamp,
     },
     KeyRevoked {
         version: u32,
         key_id: String,
         signature: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
     MandateRegistered {
         version: u32,
         mandate: SignedMandate,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
+    },
+    /// The agent named by the mandate agreed to it.
+    MandateAccepted {
+        version: u32,
+        mandate_id: String,
+        agent: String,
+        agent_signature: String,
+        timestamp: Timestamp,
     },
     MandateRevoked {
         version: u32,
         mandate_id: String,
         principal: String,
         signature: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
     CommitmentCreated {
         version: u32,
         commitment_id: String,
         commitment: CommitmentPayload,
         parties_hash: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
     SignatureAdded {
         version: u32,
@@ -329,12 +396,12 @@ pub enum LogEntryPayload {
         mandate_id: Option<String>,
         principal: Option<String>,
         signature: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
     CommitmentActivated {
         version: u32,
         commitment_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
     EventRecorded {
         version: u32,
@@ -343,7 +410,7 @@ pub enum LogEntryPayload {
         actor_key_id: String,
         payload_hash: Option<String>,
         signature: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
     /// A commitment whose `prev` is `commitment_id` became active, so `commitment_id` is
     /// amended by it (SPEC §5: "active → amended: a new commitment with prev = this one was
@@ -353,7 +420,7 @@ pub enum LogEntryPayload {
         version: u32,
         commitment_id: String,
         amended_by: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
     KeyAttested {
         version: u32,
@@ -362,7 +429,7 @@ pub enum LogEntryPayload {
         attested_by: String,
         cert_fingerprint: String,
         provider_signature: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
     PeerCheckpointAnchored {
         version: u32,
@@ -370,7 +437,7 @@ pub enum LogEntryPayload {
         peer_tree_size: u64,
         peer_root_hash: String,
         cosignature: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
 }
 

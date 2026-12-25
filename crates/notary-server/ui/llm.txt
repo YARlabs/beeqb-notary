@@ -12,7 +12,7 @@ beeqb notary proves **who agreed to what terms, and not later than when**.
 It acts as an impartial cryptographic notary: it stores content-addressed hashes, Ed25519 signatures, and an append-only RFC 9162 Merkle log of commitments and lifecycle events, issuing portable cryptographic receipts that anyone can verify completely offline without trusting the server after the fact.
 
 ## Why do you need it?
-- **AI Agent Accountability & Guardrails:** When AI agents negotiate deals, book services, or make purchases, beeqb notary seals the exact terms and evidence before signing, enforces delegated spending mandates (`limits.max_amount`, `confirm.above`), and pauses with HTTP `422 needs_human` when human principal approval is required.
+- **AI Agent Accountability & Guardrails:** When AI agents negotiate deals, book services, or make purchases, beeqb notary seals the exact terms and evidence before signing, enforces delegated spending mandates (`limits.max_amount`, `confirm.above`), and pauses with HTTP `422 needs_human` when human principal approval is required. Limits apply to `meta.amount` of the commitment; a mandate takes effect once the agent has accepted it.
 - **Tamper-Evident Agreements:** Terms are hashed with a random 16-byte salt (`terms_hash`) and canonicalized with RFC 8785 (JCS). Any change to a single character changes the `commitment_id`.
 - **Privacy by Default (`sealed` mode):** Plaintext terms and attachments stay private. Evidence bundles are encrypted client-side using envelope encryption (AEAD + HPKE X25519) so only the specified parties — and always the human principal — can decrypt them.
 - **Offline & Long-Term Verifiability:** Every receipt contains a signed Merkle checkpoint (`notary_id`, `notary_key_id`, `root_hash`, `tree_size`, `signature`), inclusion proof, party signatures, and optional witness cosignatures / RFC 3161 TSA anchors. Anyone can verify a receipt offline with `notary verify` or `notary_verify`.
@@ -31,6 +31,7 @@ It acts as an impartial cryptographic notary: it stores content-addressed hashes
   - `purchase`: booking or purchase from an external merchant (merchant key optional).
 - **Storage modes:**
   - `sealed` (default): client-side HPKE X25519 + AEAD encrypted evidence envelope; principal X25519 key must be included in recipients.
+  - `escrowed`: the content key is split 2 of 3 between exactly three holders (both parties and an arbiter); two of them together can open the evidence.
   - `public`: evidence blob readable by anyone for public commitments.
   - `self`: hash-only notarization; no evidence blob uploaded to the notary.
 
@@ -53,7 +54,7 @@ Add to your MCP config (`claude_desktop_config.json`, `.mcp.json`, Cursor MCP se
 }
 ```
 On first use, `notary-mcp` automatically generates an Ed25519 + X25519 keypair at `~/.notary/agent.key` (`0600`) and registers it on `NOTARY_SERVER_URL`.
-Optional env vars: `NOTARY_MCP_KEY_FILE`, `NOTARY_PRINCIPAL_KEY_ID` (`ed25519:...`), `NOTARY_PRINCIPAL_ENC_PUBKEY` (`x25519:...`), `NOTARY_MANDATE_ID`.
+Optional env vars: `NOTARY_MCP_KEY_FILE`, `NOTARY_PRINCIPAL_KEY_ID` (`ed25519:...`), `NOTARY_PRINCIPAL_ENC_PUBKEY` (`x25519:...`), `NOTARY_MANDATE_ID`, and `NOTARY_KEY_PASSPHRASE` (or `_FILE`, `_COMMAND`) to keep the key file encrypted.
 
 ### 2. Install the Agent Skill (`SKILL.md`)
 ```bash
@@ -77,10 +78,11 @@ cargo install --path crates/notary-mcp
 ### Available MCP Tools
 - `notary_prepare_commitment` — canonicalize terms, seal evidence with HPKE X25519, upload envelope, and return `commitment_id` + `commitment` (supports `prev` for amendments).
 - `notary_sign_or_propose` — sign with the local Ed25519 key and submit; handles mandate checks and returns `needs_human` if principal approval is required.
+- `notary_list` — commitments this key takes part in, newest first (`status`, `limit`, `before`).
 - `notary_status` — fetch current commitment state and signature count.
 - `notary_receipt` — fetch signed receipt + Merkle inclusion proof.
 - `notary_chain` — inspect full amendment chain (`root` -> `head` -> `pending_amendments`).
-- `notary_record_event` — record `fulfilled`, `disputed`, `settled`, or `revoke`.
+- `notary_record_event` — record `fulfilled`, `disputed`, `settled`, `revoke`, or `withdraw`.
 - `notary_verify` — offline cryptographic verification of receipt, checkpoint, inclusion proof, party/mandate signatures, and optional trusted witness quorum (`witnesses`, `min_witnesses`).
 
 ## Independent Witnesses & Split-View Protection
@@ -92,7 +94,7 @@ cargo install --path crates/notary-mcp
   4. Sign `"NOTARY-v1/witness\0" || JCS(CheckpointPayload) || "\0" || witness_timestamp_rfc3339` (and optionally a C2SP `cosignature/v1` line).
   5. Submit to `POST /v1/log/witness` (accepted only from active entries in the `witnesses` allowlist or registered `federation_peers`, within `max_clock_skew_sec`).
 - **How to add a witness to your Notary server:**
-  - Admin registers, edits, or re-activates a witness key via `POST /v1/log/witnesses` (with `X-Notary-Admin-Token`, upsert by `witness_id`) or `notary --server https://beeqb.com witness register --witness-id <id> --pubkey ed25519:... --admin-token "$NOTARY_ADMIN_TOKEN"` (or in the Web Console `/app#log`).
+  - Admin registers, edits, or re-activates a witness key via `POST /v1/log/witnesses` (with `X-Notary-Admin-Token`, upsert by `witness_id`) or `notary --server https://beeqb.com witness register --witness-id <id> --pubkey ed25519:... --admin-token "$NOTARY_ADMIN_TOKEN"` (or in the Web Console `/app#admin`).
   - Revoke a witness via `DELETE /v1/log/witnesses/{id}` (with `X-Notary-Admin-Token`).
   - Expose `GET /v1/log/checkpoint.txt` (C2SP `signed-note`, verifier key in `X-Notary-C2sp-Vkey`) for external public witness networks such as Omniwitness.
   - Or set `NOTARY_FEDERATION_SYNC_INTERVAL_SEC=60` to enable automatic peer checkpoint syncing, consistency verification, local anchoring, and witness cosignature pushback.
@@ -105,17 +107,18 @@ cargo install --path crates/notary-mcp
 - `GET /.well-known/notary` — notary identity, active public keys, supported versions, clock skew, rate limits.
 - `GET /healthz`, `GET /readyz`, `GET /metrics` — health, PostgreSQL readiness + Merkle `tree_size`, Prometheus metrics.
 - `POST /v1/keys`, `POST /v1/keys/{id}/rotate`, `POST /v1/keys/{id}/revoke`, `POST /v1/keys/{id}/attest`
-- `GET, POST /v1/mandates`, `POST /v1/mandates/{id}/revoke`, `GET /v1/approvals/pending`
-- `POST /v1/commitments`, `GET /v1/commitments/{id}`, `GET /v1/commitments/{id}/receipt`, `GET /v1/commitments/{id}/chain`
+- `GET, POST /v1/mandates`, `POST /v1/mandates/{id}/accept` (by the agent: `NOTARY-v1/mandate-accept\0<mandate_id>`), `POST /v1/mandates/{id}/revoke`, `GET /v1/approvals/pending`
+- `GET /openapi.json` — machine-readable description of everything below.
+- `GET /v1/commitments?status&before&limit` (your own, newest first), `POST /v1/commitments`, `GET /v1/commitments/{id}`, `GET /v1/commitments/{id}/receipt`, `GET /v1/commitments/{id}/chain`
 - `POST /v1/commitments/{id}/signatures`, `POST /v1/commitments/{id}/events`, `GET /v1/commitments/{id}/stream` (SSE)
 - `GET, PUT /v1/evidence/{id}` (up to 50 MiB), `POST /v1/commitments/{id}/verify-disclosure`
-- `GET /v1/log/checkpoint`, `GET /v1/log/checkpoint.txt` (C2SP signed-note), `GET /v1/log/entries`, `GET /v1/log/proof/inclusion`, `GET /v1/log/proof/consistency`
+- `GET /v1/log/checkpoint`, `GET /v1/log/checkpoint.txt` (C2SP signed-note), `GET /v1/log/entries` (paged: follow `next`), `GET /v1/log/proof/inclusion`, `GET /v1/log/proof/consistency`
 - `GET, POST /v1/log/witnesses`, `DELETE /v1/log/witnesses/{id}` (admin allowlist), `POST /v1/log/witness` (timestamp-bound + optional C2SP cosignature)
 - `GET, POST /v1/federation/peers`, `POST /v1/federation/cosign`, `POST /v1/federation/verify-receipt`
 - `GET /llm.txt`, `GET /llms.txt`, `GET /skills/notary/SKILL.md`
 
 ## SDKs & Self-Hosting
-- **SDKs in repo:** Rust (`crates/notary-core`, `sdks/rust`), TypeScript (`sdks/typescript`), Python (`sdks/python`), Dart/Flutter (`sdks/dart`).
+- **SDKs in repo:** Rust (`crates/notary-core`, `sdk/rust`), TypeScript (`sdk/typescript`), Python (`sdk/python`), Dart/Flutter (`sdk/dart`). Each verifies receipts offline: `verify`, `verifyReceipt`, `verify_receipt`, `verifyReceipt`.
 - **Self-host your own federated node:**
   ```bash
   git clone https://github.com/yarlabs/beeqb-notary && cd beeqb-notary

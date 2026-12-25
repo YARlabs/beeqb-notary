@@ -1,122 +1,135 @@
-use chrono::{DateTime, Utc};
-use notary_core::keys::verify_mandate_signature;
+use notary_core::Timestamp;
+use notary_core::mandate::AmountCheck;
 use notary_core::types::{
-    CommitmentKind, CommitmentPayload, CommitmentStatus, CounterpartyPolicy, EventType,
-    MandatePayload, MoneyAmount,
+    CommitmentPayload, CommitmentStatus, EventType, MoneyAmount, SignedMandate,
 };
 use serde_json::json;
 
 use crate::error::ApiError;
 
-/// Result of evaluating an agent's mandate against a commitment and optional amount.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Result of evaluating an agent's mandate against a commitment.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MandateDecision {
     Allowed,
-    NeedsHuman,
+    /// The principal has to sign; the text says why.
+    NeedsHuman(&'static str),
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_mandate(
-    mandate_id: &str,
-    payload: &MandatePayload,
-    mandate_signature: &str,
-    revoked_at: Option<DateTime<Utc>>,
+/// The amount a signature is about. It is the one inside the commitment (`meta.amount`): an
+/// amount given only next to the signature is covered by nobody's signature, so it is refused.
+pub fn bound_amount(
     commitment: &CommitmentPayload,
-    commitment_id: &str,
+    requested: Option<&MoneyAmount>,
+) -> Result<Option<MoneyAmount>, ApiError> {
+    let declared = commitment.declared_amount()?;
+    match (requested, &declared) {
+        (Some(_), None) => Err(ApiError::bad_request(
+            "amount_not_in_commitment",
+            "The amount must be part of the signed commitment: set commitment.meta.amount = {\"currency\", \"value\"}",
+        )),
+        (Some(r), Some(d)) if r != d => Err(ApiError::bad_request(
+            "amount_mismatch",
+            format!(
+                "The amount {} {} differs from commitment.meta.amount ({} {})",
+                r.value, r.currency, d.value, d.currency
+            ),
+        )),
+        _ => Ok(declared),
+    }
+}
+
+pub fn evaluate_mandate(
+    mandate: &SignedMandate,
+    revoked_at: Option<Timestamp>,
+    commitment: &CommitmentPayload,
     amount: Option<&MoneyAmount>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<MandateDecision, ApiError> {
+    let id = &mandate.mandate_id;
     if revoked_at.is_some() {
         return Err(ApiError::forbidden(
             "mandate_revoked",
-            format!("Mandate {mandate_id} has been revoked"),
+            format!("Mandate {id} has been revoked"),
         ));
     }
-    if now < payload.valid_from || now > payload.valid_until {
+    if !mandate.payload.is_valid_at(now) {
         return Err(ApiError::forbidden(
             "mandate_expired",
-            format!("Mandate {mandate_id} is outside its validity window"),
+            format!("Mandate {id} is outside its validity window"),
         ));
     }
-
-    verify_mandate_signature(&payload.principal, mandate_id, mandate_signature)?;
-
-    if !payload.scope.kinds.contains(&commitment.kind) {
+    mandate.verify_principal()?;
+    if mandate.verify_acceptance().is_err() {
         return Err(ApiError::forbidden(
-            "scope_denied",
-            format!(
-                "Commitment kind {:?} is not in mandate scope",
-                commitment.kind
-            ),
+            "mandate_not_accepted",
+            format!("Mandate {id} was not accepted by its agent (POST /v1/mandates/{id}/accept)"),
         ));
     }
+    mandate.payload.check_scope(commitment)?;
 
-    if let Some(ref allowed_schemas) = payload.scope.schemas {
-        let req_schema = commitment
-            .meta
-            .as_ref()
-            .and_then(|m| m.get("schema"))
-            .and_then(|s| s.as_str());
-        match req_schema {
-            Some(s) if allowed_schemas.iter().any(|a| a == s) => {}
-            _ => {
-                return Err(ApiError::forbidden(
-                    "scope_denied",
-                    "Commitment meta.schema is not permitted by mandate scope",
-                ));
-            }
+    let amount = bound_amount(commitment, amount)?;
+    match mandate.payload.check_amount(amount.as_ref()) {
+        AmountCheck::Allowed => Ok(MandateDecision::Allowed),
+        AmountCheck::NeedsHuman => Ok(MandateDecision::NeedsHuman(
+            "Amount exceeds confirm.above limit; principal signature required",
+        )),
+        AmountCheck::Undeclared => Ok(MandateDecision::NeedsHuman(
+            "The mandate has money limits but the commitment declares no meta.amount; principal signature required",
+        )),
+        AmountCheck::Exceeded(msg) => Err(ApiError::mandate_exceeded(
+            msg,
+            json!({ "commitment_id": commitment.commitment_id()?, "mandate_id": id }),
+        )),
+    }
+}
+
+/// Structural checks of a new commitment, before it is written to the log for good.
+pub fn validate_commitment(c: &CommitmentPayload, now: Timestamp) -> Result<(), ApiError> {
+    use notary_core::jcs::parse_sha256_prefixed;
+    use notary_core::keys::ed25519_pubkey_from_key_id;
+    use notary_core::types::{CommitmentKind, PROTOCOL_VERSION};
+
+    const MAX_PARTIES: usize = 100;
+    const MAX_META_BYTES: usize = 64 * 1024;
+    let bad = |m: String| Err(ApiError::bad_request("invalid_commitment", m));
+
+    if c.version != PROTOCOL_VERSION {
+        return bad(format!("unsupported version {}", c.version));
+    }
+    parse_sha256_prefixed(&c.terms_hash)?;
+    if let Some(root) = &c.evidence_root {
+        parse_sha256_prefixed(root)?;
+    }
+    if c.parties.is_empty() || c.parties.len() > MAX_PARTIES {
+        return bad(format!("a commitment has 1 to {MAX_PARTIES} parties"));
+    }
+    for (i, p) in c.parties.iter().enumerate() {
+        ed25519_pubkey_from_key_id(&p.key_id)?;
+        if c.parties[..i].iter().any(|q| q.key_id == p.key_id) {
+            return bad(format!("party {} is listed twice", p.key_id));
         }
     }
-
-    if let Some(CounterpartyPolicy::List(ref allowed)) = payload.limits.counterparties {
-        for p in &commitment.parties {
-            if p.key_id != payload.agent
-                && p.key_id != payload.principal
-                && !allowed.iter().any(|a| a == &p.key_id)
-            {
-                return Err(ApiError::forbidden(
-                    "scope_denied",
-                    format!("Counterparty {} is not allowed by mandate", p.key_id),
-                ));
-            }
+    if let Some(q) = c.quorum {
+        if c.kind != CommitmentKind::Multilateral {
+            return bad("quorum applies to multilateral commitments only".into());
+        }
+        if q == 0 || q as usize > c.parties.len() {
+            return bad(format!(
+                "quorum must be between 1 and the number of parties ({})",
+                c.parties.len()
+            ));
         }
     }
-
-    if let Some(amt) = amount {
-        if let Some(ref max_amt) = payload.limits.max_amount {
-            if amt.currency != max_amt.currency {
-                return Err(ApiError::mandate_exceeded(
-                    format!(
-                        "Currency {} does not match mandate limit currency {}",
-                        amt.currency, max_amt.currency
-                    ),
-                    json!({ "commitment_id": commitment_id, "mandate_id": mandate_id }),
-                ));
-            }
-            if amt.value > max_amt.value {
-                return Err(ApiError::mandate_exceeded(
-                    format!(
-                        "Amount {} {} exceeds mandate max_amount ({} {})",
-                        amt.value, amt.currency, max_amt.value, max_amt.currency
-                    ),
-                    json!({ "commitment_id": commitment_id, "mandate_id": mandate_id }),
-                ));
-            }
-        }
-
-        // A threshold in another currency cannot be compared: the principal decides.
-        if let Some(ref above) = payload.confirm.above
-            && (amt.currency != above.currency || amt.value > above.value)
-        {
-            return Ok(MandateDecision::NeedsHuman);
-        }
-    } else if payload.limits.max_amount.is_some() || payload.confirm.above.is_some() {
-        // The mandate has money limits but the agent declared no amount: the limits cannot be
-        // checked, so the commitment waits for the principal instead of passing silently.
-        return Ok(MandateDecision::NeedsHuman);
+    if c.valid_until.is_some_and(|t| t <= now) {
+        return bad("valid_until is in the past".into());
     }
-
-    Ok(MandateDecision::Allowed)
+    if let Some(meta) = &c.meta
+        && meta.to_string().len() > MAX_META_BYTES
+    {
+        return bad(format!("meta is larger than {MAX_META_BYTES} bytes"));
+    }
+    c.declared_amount()?;
+    Ok(())
 }
 
 /// Derive the authoritative `CommitmentStatus` from its signatures and lifecycle events.
@@ -124,9 +137,8 @@ pub fn derive_status(
     commitment: &CommitmentPayload,
     signed_party_keys: &[String],
     events: &[(EventType, String)],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> CommitmentStatus {
-    // Check terminal/override events in order
     let mut is_disputed = false;
     let mut is_fulfilled = false;
     let mut is_amended = false;
@@ -145,49 +157,23 @@ pub fn derive_status(
                 is_fulfilled = true;
                 is_disputed = false;
             }
-            EventType::Revoke => {
-                if !revoke_actors.contains(&actor.as_str()) {
-                    revoke_actors.push(actor.as_str());
-                }
-            }
+            EventType::Revoke => revoke_actors.push(actor),
         }
     }
 
-    let required_parties: Vec<&str> = commitment
+    // Everyone bound by the commitment has to revoke it.
+    let any_required = commitment.parties.iter().any(|p| p.must_sign);
+    let all_revoked = commitment
         .parties
         .iter()
-        .filter(|p| p.must_sign)
-        .map(|p| p.key_id.as_str())
-        .collect();
-
-    let all_required_revoked = if required_parties.is_empty() {
-        commitment
-            .parties
-            .iter()
-            .all(|p| revoke_actors.contains(&p.key_id.as_str()))
-    } else {
-        required_parties.iter().all(|k| revoke_actors.contains(k))
-    };
-
-    if all_required_revoked && !revoke_actors.is_empty() {
+        .filter(|p| p.must_sign || !any_required)
+        .all(|p| revoke_actors.contains(&p.key_id.as_str()));
+    if all_revoked && !revoke_actors.is_empty() {
         return CommitmentStatus::Revoked;
     }
 
-    // Check quorum / activation
-    let has_quorum = match (commitment.kind, commitment.quorum) {
-        (CommitmentKind::Multilateral, Some(q)) => signed_party_keys.len() >= q as usize,
-        _ => {
-            if required_parties.is_empty() {
-                !signed_party_keys.is_empty()
-            } else {
-                required_parties
-                    .iter()
-                    .all(|req| signed_party_keys.iter().any(|s| s == req))
-            }
-        }
-    };
-
-    if is_withdrawn && !has_quorum {
+    let fully_signed = commitment.missing_signatures(signed_party_keys).is_empty();
+    if is_withdrawn && !fully_signed {
         return CommitmentStatus::Withdrawn;
     }
     if is_amended {
@@ -199,16 +185,26 @@ pub fn derive_status(
     if is_disputed {
         return CommitmentStatus::Disputed;
     }
-
-    if let Some(vu) = commitment.valid_until
-        && now > vu
-    {
+    if commitment.valid_until.is_some_and(|t| now > t) {
         return CommitmentStatus::Expired;
     }
-
-    if has_quorum {
+    if fully_signed {
         CommitmentStatus::Active
     } else {
         CommitmentStatus::Pending
+    }
+}
+
+/// The wire and database name of a status.
+pub fn status_str(status: CommitmentStatus) -> &'static str {
+    match status {
+        CommitmentStatus::Pending => "pending",
+        CommitmentStatus::Active => "active",
+        CommitmentStatus::Fulfilled => "fulfilled",
+        CommitmentStatus::Disputed => "disputed",
+        CommitmentStatus::Amended => "amended",
+        CommitmentStatus::Revoked => "revoked",
+        CommitmentStatus::Withdrawn => "withdrawn",
+        CommitmentStatus::Expired => "expired",
     }
 }
