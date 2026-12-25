@@ -438,6 +438,25 @@ export const RU = {
   'Revoke the witness "{0}"? Its cosignatures are no longer accepted.': 'Отозвать свидетеля «{0}»? Его подписи больше не будут приниматься.',
   'Witness "{0}" revoked.': 'Свидетель «{0}» отозван.',
   'Witness "{0}" saved.': 'Свидетель «{0}» сохранён.',
+  'Notaries this one is a witness of': 'Чей журнал заверяет этот нотариус',
+  'Another notary asks for it with <code>NOTARY_WITNESS_URLS</code> in its settings. Each of its checkpoints is cosigned here if it continues the last one.':
+    'Другой нотариус просит об этом настройкой <code>NOTARY_WITNESS_URLS</code>. Каждая его контрольная точка подписывается здесь, если она продолжает предыдущую.',
+  'The setting <code>NOTARY_WITNESS_POLICY</code> decides about new requests: <code>open</code> agrees at once, <code>approval</code> waits for you here, <code>off</code> refuses.':
+    'Что делать с новыми запросами, решает настройка <code>NOTARY_WITNESS_POLICY</code>: <code>open</code> — соглашаться сразу, <code>approval</code> — ждать вашего решения здесь, <code>off</code> — отказывать.',
+  'New requests are accepted at once.': 'Новые запросы принимаются сразу.',
+  'The administrator approves new requests.': 'Новые запросы одобряет администратор.',
+  'New requests are refused.': 'Новые запросы отклоняются.',
+  'Nobody has asked yet.': 'Запросов пока не было.',
+  'notary': 'нотариус',
+  'entries seen': 'видел записей',
+  'last cosigned': 'последняя подпись',
+  'waiting for approval': 'ждёт одобрения',
+  'refused': 'отказано',
+  'Agree': 'Согласиться',
+  'Refuse': 'Отказать',
+  'Stop being the witness of "{0}"? It can ask again only after you allow it here.': 'Перестать быть свидетелем «{0}»? Попросить снова он сможет, только если вы разрешите это здесь.',
+  'This notary is now a witness of "{0}".': 'Теперь этот нотариус — свидетель «{0}».',
+  'This notary is no longer a witness of "{0}".': 'Этот нотариус больше не свидетель «{0}».',
   'Enter the admin token first.': 'Сначала введите токен администратора.',
   'A witness needs an ID and a key that looks like ed25519:…': 'Свидетелю нужны witness_id и ключ вида ed25519:…',
 
@@ -510,4 +529,22 @@ export const RU = {
   'Get the <code>notary</code> CLI': 'Установите программу <code>notary</code>',
   'Create a key and register it on this notary': 'Создайте ключ и зарегистрируйте его у этого нотариуса',
   'Verify a receipt offline': 'Проверьте квитанцию без сети',
+  'Witness': 'Свидетель',
+  'Make this notary your witness': 'Сделайте этот сервер своим свидетелем',
+  'Do you run your own beeqb notary? Then this server can watch its log. It cosigns every new state of the log and refuses once old entries are rewritten, so your clients need not take your word for it.':
+    'У вас свой сервер beeqb notary? Этот сервер может следить за его журналом. Он подписывает каждое новое состояние журнала и откажет, если старые записи перепишут, поэтому вашим клиентам не придётся верить вам на слово.',
+  'Name your server after its domain': 'Назовите сервер по его домену',
+  '<code>NOTARY_ID</code> must be the domain at which your server answers over HTTPS. That is how we know that the name is yours.':
+    'В <code>NOTARY_ID</code> должен быть домен, на котором ваш сервер отвечает по HTTPS. Так мы убеждаемся, что имя принадлежит вам.',
+  'Add one setting': 'Добавьте одну настройку',
+  'Put this address into <code>NOTARY_WITNESS_URLS</code> and restart your server. It needs version 0.3.1 or later.':
+    'Укажите адрес этого сервера в <code>NOTARY_WITNESS_URLS</code> и перезапустите свой. Нужна версия 0.3.1 или новее.',
+  'Check the result': 'Проверьте результат',
+  'Within a minute after the next entry, <code>witness_cosignatures</code> at <code>/v1/log/checkpoint</code> of your server names this notary.':
+    'В течение минуты после новой записи в <code>witness_cosignatures</code> по адресу <code>/v1/log/checkpoint</code> вашего сервера появится этот нотариус.',
+  'Settings of your server': 'Настройки вашего сервера',
+  'This notary agrees automatically: there is nothing to register and nobody to ask.': 'Этот нотариус соглашается автоматически: регистрироваться и спрашивать разрешения не нужно.',
+  'The administrator of this notary approves each request. Until then your server keeps asking.': 'Каждый запрос одобряет администратор этого нотариуса. До этого ваш сервер будет повторять запрос.',
+  'The witness sees hashes and signatures of the public log, never the terms of an agreement. All notaries it watches: <a href="/v1/witness/logs"><code>/v1/witness/logs</code></a>.':
+    'Свидетель видит только хеши и подписи открытого журнала, но не условия соглашений. Все нотариусы, за которыми он следит: <a href="/v1/witness/logs"><code>/v1/witness/logs</code></a>.',
 };

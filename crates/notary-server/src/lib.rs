@@ -18,6 +18,7 @@ pub mod telemetry;
 pub mod tsa;
 pub mod webhooks;
 pub mod witness_worker;
+pub mod witnessing;
 pub mod workers;
 
 use std::sync::atomic::AtomicBool;
@@ -41,11 +42,16 @@ use crate::signer::{KEY_FILE, KmsHttpSigner, LocalDevSigner, NotarySigner};
 use crate::tsa::anchor_latest_once;
 use crate::webhooks::deliver_due;
 use crate::witness_worker::sync_peers_once;
+use crate::witnessing::ask_witnesses_once;
 use crate::workers::Workers;
 
 /// How many uploads of evidence and open event streams are served at a time.
 const MAX_UPLOADS: usize = 4;
 const MAX_STREAMS: usize = 1000;
+/// How many notaries are looked up at a time because somebody asked for a witness, and how often
+/// the same one is per minute.
+const MAX_NOTARY_READS: usize = 8;
+const NOTARY_READS_PER_MIN: u32 = 10;
 
 /// The log, opened for writing, with its Merkle tree, the signer and the database.
 struct Core {
@@ -181,6 +187,8 @@ pub async fn init_state(config: ServerConfig) -> Result<AppState, ApiError> {
         workers,
         uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
         streams: Arc::new(Semaphore::new(MAX_STREAMS)),
+        notary_reads: Arc::new(Semaphore::new(MAX_NOTARY_READS)),
+        notary_read_limiter: Arc::new(RateLimiter::new(NOTARY_READS_PER_MIN)),
         stopping: Arc::new(AtomicBool::new(false)),
         http_metrics: Arc::default(),
         metrics_cache: Arc::default(),
@@ -235,6 +243,15 @@ fn spawn_workers(
                     .map(drop)
                     .map_err(|e| e.message)
             }
+        });
+    }
+    if !config.witness_urls.is_empty() {
+        let (pool, tree) = (pool.clone(), Arc::clone(&sequencer.tree));
+        let config = Arc::new(config.clone());
+        let every = Duration::from_secs(config.witness_interval_sec.max(5));
+        workers.spawn("witnesses", every, None, move || {
+            let (pool, tree, config) = (pool.clone(), Arc::clone(&tree), Arc::clone(&config));
+            async move { ask_witnesses_once(&pool, &tree, &config).await }
         });
     }
     if config.federation_sync_interval_sec > 0 {

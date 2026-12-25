@@ -179,8 +179,8 @@ function showTab(name, focus) {
     commitments: isRegistered() && ['cOut', () => listMine()],
     mandates: isRegistered() && ['mandatesOut', loadMandates],
     approvals: isRegistered() && ['approvalsOut', loadApprovals],
-    log: ['logOut', () => showWitnesses('witnessList')],
-    admin: ['witnessOut', () => showWitnesses('adminWitnesses', true)],
+    log: ['logOut', () => Promise.all([showWitnesses('witnessList'), showWitnessed('witnessedList')])],
+    admin: ['witnessOut', () => Promise.all([showWitnesses('adminWitnesses', true), showWitnessed('adminWitnessed', true)])],
   }[name];
   if (load) run(...load)();
 }
@@ -991,14 +991,31 @@ async function showWitnesses(box, admin) {
       }), 'danger') : null)] : []),
   ])));
 }
-async function adminFetch(method, path, body) {
+async function showWitnessed(box, admin) {
+  const { policy, logs } = await publicJson('/v1/witness/logs');
+  const rule = el('p', { class: 'hint' }, { open: t('New requests are accepted at once.'), approval: t('The administrator approves new requests.'), off: t('New requests are refused.') }[policy]);
+  if (!logs.length) { $(box).replaceChildren(rule, el('p', { class: 'hint' }, t('Nobody has asked yet.'))); return; }
+  const set = (log, active) => run('witnessedOut', async () => {
+    if (!active && !confirm(t('Stop being the witness of "{0}"? It can ask again only after you allow it here.', log.notary_id))) return;
+    if (await adminFetch('POST', `/v1/witness/logs/${encodeURIComponent(log.notary_id)}`, { active }, 'witnessedOut')) setOut('witnessedOut', active ? t('This notary is now a witness of "{0}".', log.notary_id) : t('This notary is no longer a witness of "{0}".', log.notary_id), 'ok');
+  });
+  const states = { active: ['ok', t('active')], pending: ['warn', t('waiting for approval')], blocked: ['err', t('refused')] };
+  $(box).replaceChildren(rule, table([t('notary'), t('entries seen'), t('last cosigned'), t('status'), ...(admin ? [''] : [])], logs.map((log) => [
+    mono(log.notary_id), log.tree_size, log.seen_at ? time(log.seen_at) : '—',
+    el('span', { class: `badge ${states[log.status][0]}` }, states[log.status][1]),
+    ...(admin ? [el('div', { class: 'actions' },
+      log.status === 'active' ? null : button(t('Agree'), set(log, true)),
+      log.status === 'blocked' ? null : button(t('Refuse'), set(log, false), 'danger'))] : []),
+  ])));
+}
+async function adminFetch(method, path, body, out = 'witnessOut') {
   const token = $('wAdminToken').value.trim();
   if (!token) throw new Error(t('Enter the admin token first.'));
   const result = await answer(await fetch(path, {
     method, headers: { 'content-type': 'application/json', 'x-notary-admin-token': token }, body: body && JSON.stringify(body),
   }));
-  if (!accepted('witnessOut', result)) return false;
-  await showWitnesses('adminWitnesses', true);
+  if (!accepted(out, result)) return false;
+  await Promise.all([showWitnesses('adminWitnesses', true), showWitnessed('adminWitnessed', true)]);
   return true;
 }
 on('btnSaveWitness', 'witnessOut', async () => {

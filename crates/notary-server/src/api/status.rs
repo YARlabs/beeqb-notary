@@ -131,7 +131,7 @@ async fn database_metrics(state: &AppState) -> Result<String, ApiError> {
     {
         return Ok(text.clone());
     }
-    type Row = (i64, i64, i64, i64, i64, i64, i64, i64);
+    type Row = (i64, i64, i64, i64, i64, i64, i64, i64, i64);
     let row: Row = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM commitments),
                 (SELECT COUNT(*) FROM commitments WHERE status = 'pending'),
@@ -140,7 +140,8 @@ async fn database_metrics(state: &AppState) -> Result<String, ApiError> {
                 (SELECT COUNT(*) FROM federation_peers),
                 (SELECT COUNT(*) FROM witnesses WHERE active),
                 (SELECT COUNT(*) FROM webhook_deliveries WHERE delivered_at IS NULL AND failed_at IS NULL),
-                (SELECT COUNT(*) FROM webhook_deliveries WHERE failed_at IS NOT NULL)",
+                (SELECT COUNT(*) FROM webhook_deliveries WHERE failed_at IS NOT NULL),
+                (SELECT COUNT(*) FROM witness_logs WHERE status = 'active')",
     )
     .fetch_one(&state.pool)
     .await?;
@@ -181,6 +182,11 @@ async fn database_metrics(state: &AppState) -> Result<String, ApiError> {
             "notary_webhooks_given_up",
             "Webhook deliveries given up in the last week",
             row.7,
+        ),
+        (
+            "notary_witnessed_logs_total",
+            "Other notaries that this one is a witness of",
+            row.8,
         ),
     ] {
         text.push_str(&format!(

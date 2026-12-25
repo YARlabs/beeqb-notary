@@ -5,9 +5,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use notary_core::Timestamp;
-use notary_core::jcs::{canonicalize_struct, parse_sha256_prefixed};
+use notary_core::jcs::canonicalize_struct;
 use notary_core::keys::{ed25519_pubkey_from_key_id, verify_checkpoint_signature};
-use notary_core::merkle::{DisclosureProof, verify_consistency_proof};
+use notary_core::merkle::DisclosureProof;
 use notary_core::types::{
     Checkpoint, CommitmentPayload, PROTOCOL_VERSION, Receipt, SignedMandate, WellKnownNotary,
     WitnessCosignature,
@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 use crate::error::ApiError;
 use crate::outbound::check_webhook_url;
 use crate::sequencer::Command;
+use crate::witness_worker::worth_anchoring;
+use crate::witnessing::observe;
 
 use super::{AppState, check_admin_token};
 
@@ -85,7 +87,11 @@ type PeerRow = (String, Option<String>, i64, Option<String>, Value);
 
 async fn list_federation_peers(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let rows: Vec<PeerRow> = sqlx::query_as(
-        "SELECT notary_id, endpoint_url, last_tree_size, last_root_hash, well_known_json FROM federation_peers ORDER BY created_at ASC",
+        "SELECT p.notary_id, p.endpoint_url, GREATEST(p.last_tree_size, s.tree_size),
+                CASE WHEN s.tree_size > p.last_tree_size THEN s.root_hash ELSE p.last_root_hash END,
+                p.well_known_json
+         FROM federation_peers p LEFT JOIN seen_checkpoints s USING (notary_id)
+         ORDER BY p.created_at ASC",
     )
     .fetch_all(&state.pool)
     .await?;
@@ -113,12 +119,12 @@ async fn federation_cosign(
 ) -> Result<Json<WitnessCosignature>, ApiError> {
     let peer_id = &req.checkpoint.payload.notary_id;
     let row: Option<(Value, i64, Option<String>)> = sqlx::query_as(
-        "SELECT well_known_json, last_tree_size, last_root_hash FROM federation_peers WHERE notary_id = $1",
+        "SELECT well_known_json, last_tree_size, endpoint_url FROM federation_peers WHERE notary_id = $1",
     )
     .bind(peer_id)
     .fetch_optional(&state.pool)
     .await?;
-    let (wk_val, last_size, last_root) = row.ok_or_else(|| {
+    let (wk_val, last_size, endpoint_url) = row.ok_or_else(|| {
         ApiError::not_found(
             "peer_not_found",
             format!("Federation peer '{peer_id}' not found"),
@@ -135,56 +141,12 @@ async fn federation_cosign(
     let cp_jcs = canonicalize_struct(&req.checkpoint.payload)?;
     verify_checkpoint_signature(&pk.pubkey, &cp_jcs, &req.checkpoint.signature)?;
 
-    if last_size > 0 {
-        let new_size = req.checkpoint.payload.tree_size as i64;
-        if new_size < last_size {
-            return Err(ApiError::conflict(
-                "split_view_detected",
-                "Peer checkpoint tree_size regressed (rollback detected)",
-            ));
-        }
-        if new_size == last_size {
-            if last_root.as_deref() != Some(req.checkpoint.payload.root_hash.as_str()) {
-                return Err(ApiError::conflict(
-                    "split_view_detected",
-                    "Peer checkpoint root_hash differs at same tree_size (split-view detected)",
-                ));
-            }
-        } else {
-            let proof_strs = req.consistency_proof.ok_or_else(|| {
-                ApiError::bad_request(
-                    "consistency_proof_required",
-                    format!(
-                        "consistency_proof is required when advancing peer tree_size from {last_size} to {}",
-                        req.checkpoint.payload.tree_size
-                    ),
-                )
-            })?;
-            let prev_root = last_root.ok_or_else(|| {
-                ApiError::internal("stored federation peer last_root_hash is missing")
-            })?;
-            let r1 = parse_sha256_prefixed(&prev_root)?;
-            let r2 = parse_sha256_prefixed(&req.checkpoint.payload.root_hash)?;
-            let nodes: Vec<[u8; 32]> = proof_strs
-                .iter()
-                .map(|s| parse_sha256_prefixed(s))
-                .collect::<Result<_, _>>()?;
-            if verify_consistency_proof(
-                last_size as u64,
-                req.checkpoint.payload.tree_size,
-                &r1,
-                &r2,
-                &nodes,
-            )
-            .is_err()
-            {
-                return Err(ApiError::conflict(
-                    "commitment_conflict",
-                    "Peer checkpoint failed consistency proof (split-view detected)",
-                ));
-            }
-        }
-    }
+    observe(
+        &state.pool,
+        &req.checkpoint.payload,
+        req.consistency_proof.as_deref(),
+    )
+    .await?;
 
     let cosig = state.signer.sign_federation_cosignature(&cp_jcs).await?;
     let response = WitnessCosignature {
@@ -194,8 +156,17 @@ async fn federation_cosign(
         signature: cosig.clone(),
         c2sp_signature: None,
     };
-    if last_size > 0 && req.checkpoint.payload.tree_size == last_size as u64 {
-        // Anchored already: repeating the request must not grow our log.
+    let size = req.checkpoint.payload.tree_size;
+    if size <= last_size as u64
+        || !worth_anchoring(
+            &state.pool,
+            peer_id,
+            endpoint_url.as_deref(),
+            last_size as u64,
+            size,
+        )
+        .await?
+    {
         return Ok(Json(response));
     }
     state

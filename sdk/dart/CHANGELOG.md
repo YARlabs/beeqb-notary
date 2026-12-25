@@ -1,3 +1,7 @@
+## 0.3.1
+
+- No changes; released together with the server.
+
 ## 0.3.0
 
 - `verifyReceipt` (`package:notary_sdk/verify.dart`) checks a receipt offline, by the same test

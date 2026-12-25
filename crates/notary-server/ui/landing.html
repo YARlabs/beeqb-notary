@@ -370,6 +370,7 @@
       <a href="#how" data-t>How it works</a>
       <a href="#agents" data-t>MCP &amp; Skills</a>
       <a href="#quickstart" data-t>Quickstart</a>
+      <a href="#witness" data-witness hidden data-t>Witness</a>
       <a href="/llm.txt">llm.txt</a>
       <a href="https://yar.ink/docs/notary/overview" target="_blank" rel="noopener" data-t>Documentation</a>
       <a href="https://github.com/yarlabs/beeqb-notary" target="_blank" rel="noopener" data-t>Source code</a>
@@ -529,6 +530,40 @@ notary verify receipt.json --commitment commitment.json --notary-keys notary-key
         <pre><code>docker compose --profile server up --build -d</code></pre>
       </div>
     </section>
+
+    <section id="witness" data-witness hidden>
+      <h2 data-t>Make this notary your witness</h2>
+      <p class="lead" data-t>Do you run your own beeqb notary? Then this server can watch its log. It cosigns every new state of
+        the log and refuses once old entries are rewritten, so your clients need not take your word for it.</p>
+      <div class="steps">
+        <div class="card">
+          <h3 data-t>Name your server after its domain</h3>
+          <p data-t><code>NOTARY_ID</code> must be the domain at which your server answers over HTTPS. That is how we know that the
+            name is yours.</p>
+        </div>
+        <div class="card">
+          <h3 data-t>Add one setting</h3>
+          <p data-t>Put this address into <code>NOTARY_WITNESS_URLS</code> and restart your server. It needs version 0.3.1 or
+            later.</p>
+        </div>
+        <div class="card">
+          <h3 data-t>Check the result</h3>
+          <p data-t>Within a minute after the next entry, <code>witness_cosignatures</code> at <code>/v1/log/checkpoint</code> of
+            your server names this notary.</p>
+        </div>
+      </div>
+      <div class="code-box">
+        <h3 data-t>Settings of your server</h3>
+        <pre><code>NOTARY_ID=notary.example.com
+NOTARY_WITNESS_URLS=<span class="origin">https://beeqb.com</span></code></pre>
+        <p style="margin:12px 0 0;color:var(--muted);font-size:14px;" data-policy="open" hidden data-t>This notary agrees automatically: there is nothing to
+          register and nobody to ask.</p>
+        <p style="margin:12px 0 0;color:var(--muted);font-size:14px;" data-policy="approval" hidden data-t>The administrator of this notary approves each request.
+          Until then your server keeps asking.</p>
+        <p style="margin:12px 0 0;color:var(--muted);font-size:14px;" data-t>The witness sees hashes and signatures of the public log, never the terms of an
+          agreement. All notaries it watches: <a href="/v1/witness/logs"><code>/v1/witness/logs</code></a>.</p>
+      </div>
+    </section>
   </main>
 
   <footer>
@@ -564,6 +599,14 @@ notary verify receipt.json --commitment commitment.json --notary-keys notary-key
           set('statStorage', wk.default_storage_mode || 'unknown');
         })
         .catch(function () { set('statNode', location.host, true); set('statStorage', 'unavailable', true); });
+      fetch('/v1/witness/logs')
+        .then(function (r) { if (!r.ok) throw new Error(); return r.json(); })
+        .then(function (w) {
+          if (w.policy === 'off') return;
+          document.querySelectorAll('[data-witness], [data-policy="' + w.policy + '"]').forEach(function (n) { n.hidden = false; });
+          if (location.hash === '#witness') document.getElementById('witness').scrollIntoView();
+        })
+        .catch(function () {});
       fetch('/v1/log/checkpoint')
         .then(function (r) { if (!r.ok) throw new Error(); return r.json(); })
         .then(function (cp) {

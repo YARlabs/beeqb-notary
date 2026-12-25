@@ -116,6 +116,9 @@ An empty variable counts as unset; a value that cannot be used stops the start w
 | `NOTARY_MAX_CLOCK_SKEW_SEC` | `120` | Allowed age of a signed request |
 | `NOTARY_DEFAULT_STORAGE_MODE`, `NOTARY_CLEANUP_INTERVAL_SEC` | `sealed`, `300` | |
 | `NOTARY_TSA_URL` | | RFC 3161 time-stamping authority |
+| `NOTARY_WITNESS_URLS` | | Notaries that shall witness this one, comma-separated, such as `https://beeqb.com` |
+| `NOTARY_WITNESS_POLICY` | `off` | Whether others may have this notary as a witness: `off`, `approval` or `open` |
+| `NOTARY_WITNESS_INTERVAL_SEC`, `NOTARY_PUBLIC_URL` | `60`, `https://{NOTARY_ID}` | How often checkpoints go to the witnesses; where they reach this notary |
 | `NOTARY_FEDERATION_SYNC_INTERVAL_SEC` | `0` (off) | Sync with peer notaries |
 | `NOTARY_WEBHOOK_ALLOW_PRIVATE` | `false` | Development only: webhooks to private addresses |
 | `RUST_LOG`, `NOTARY_LOG_FORMAT` | `info`, `text` | `json` writes one object per line |
@@ -230,6 +233,16 @@ See [skills/notary/SKILL.md](skills/notary/SKILL.md) for the agent behavioral po
 
 Each organization or operator runs its own independent `notary-server` instance. Servers do **not** share a database or trust each other's state implicitly.
 
+### Another notary as your witness
+One setting is enough on the side that wants a witness:
+```bash
+NOTARY_ID=notary.example.com          # the domain at which this server answers over HTTPS
+NOTARY_WITNESS_URLS=https://beeqb.com
+```
+The server then asks the witness, puts it on its own allowlist, and sends every new checkpoint with a consistency proof. The witness reads `https://<NOTARY_ID>/.well-known/notary`, so nobody can enroll under a name that is not theirs, and cosigns only what continues the last checkpoint it saw.
+
+The witness agrees by `NOTARY_WITNESS_POLICY`: `off` (default) refuses, `approval` waits for the administrator in `/app#admin`, `open` agrees at once. The administrator can refuse any notary at any time. Witnessing adds nothing to the log of the witness, so two notaries may witness each other. `GET /v1/witness/logs` lists whom a notary watches.
+
 ### Independent Witnesses (Allowlist + Quorum + C2SP)
 1. **Register, edit, or revoke a witness (admin):** authorized witnesses are stored in the `witnesses` allowlist via `POST /v1/log/witnesses` (requires `X-Notary-Admin-Token`; upsert by `witness_id` updates `pubkey`/`endpoint_url` and re-activates), listed via `GET /v1/log/witnesses`, and revoked via `DELETE /v1/log/witnesses/{id}` (also manageable in the Web Console at `/app#admin`).
 2. **Run an external witness (`notary witness run`):**
@@ -256,6 +269,7 @@ Each organization or operator runs its own independent `notary-server` instance.
 1. A peer's `/.well-known/notary` document is registered via `POST /v1/federation/peers` (protected by `X-Notary-Admin-Token`).
 2. Cross-notary checkpoint anchoring (`POST /v1/federation/cosign`) strictly rejects rollbacks (`tree_size < last_size`, `409`), equivocation at the same size (`409`), and advancing `tree_size` without an RFC 9162 `consistency_proof` (`400 consistency_proof_required`). Valid checkpoints are cosigned (`NOTARY-v1/federation\0`) and recorded in the local Merkle log.
 3. Setting `NOTARY_FEDERATION_SYNC_INTERVAL_SEC` (e.g., `60`) enables the background sync worker that polls registered peers with `endpoint_url`, verifies consistency proofs, anchors checkpoints locally, and pushes timestamp-bound witness cosignatures back to each peer's `/v1/log/witness`.
+   Growth that consists only of a peer's own anchors is cosigned but not anchored; otherwise two notaries that sync with each other would write an entry about each other's last entry for ever. A peer whose log cannot be read (no `endpoint_url`) is anchored at most once an hour.
 4. Mutual receipt verification (`POST /v1/federation/verify-receipt`) validates both the issuing notary's receipt/inclusion proof and any peer cosignatures.
 
 ---

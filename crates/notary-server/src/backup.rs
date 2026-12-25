@@ -1,7 +1,7 @@
 //! Copying a notary, checking a copy, and starting again from it.
 //!
 //! The log alone gives back every agreement, but not everything the notary has: witness
-//! cosignatures, timestamps, webhooks and the lists of witnesses and peers are only in
+//! cosignatures, timestamps, webhooks and what is known of witnesses and other notaries are only in
 //! PostgreSQL, evidence is only in its store, and without the signing key it is another notary.
 //! A backup is a directory with all of it:
 //!
@@ -43,7 +43,7 @@ const TABLES: &str = "tables.json";
 
 /// Rows the log cannot give back, with what to leave out. Order matters for nothing: there are
 /// no references between these tables.
-const TABLE_QUERIES: [(&str, &str); 9] = [
+const TABLE_QUERIES: [(&str, &str); 11] = [
     ("notary_keys", "TRUE"),
     (
         "checkpoints",
@@ -53,6 +53,8 @@ const TABLE_QUERIES: [(&str, &str); 9] = [
     ("identity_providers", "TRUE"),
     ("witnesses", "TRUE"),
     ("federation_peers", "TRUE"),
+    ("seen_checkpoints", "TRUE"),
+    ("witness_logs", "TRUE"),
     ("webhooks", "TRUE"),
     (
         "webhook_deliveries",

@@ -714,6 +714,11 @@
         <p class="hint" data-t>Independent observers that cosign the checkpoints of this server; they never see private terms. To become one, run <code>notary keys generate</code>, send your key to the administrator of this node, then run <code>notary witness run</code>. The checkpoint as a signed note: <a href="/v1/log/checkpoint.txt" target="_blank" rel="noopener"><code>/v1/log/checkpoint.txt</code></a>.</p>
         <div id="witnessList"></div>
       </div>
+      <div class="card">
+        <h2 data-t>Notaries this one is a witness of</h2>
+        <p class="hint" data-t>Another notary asks for it with <code>NOTARY_WITNESS_URLS</code> in its settings. Each of its checkpoints is cosigned here if it continues the last one.</p>
+        <div id="witnessedList"></div>
+      </div>
     </section>
 
     <!-- ADMINISTRATION -->
@@ -731,6 +736,12 @@
         </div>
         <button class="primary" type="button" id="btnSaveWitness" data-t>Save witness</button>
         <pre id="witnessOut" aria-live="polite"></pre>
+      </div>
+      <div class="card">
+        <h2 data-t>Notaries this one is a witness of</h2>
+        <p class="hint" data-t>The setting <code>NOTARY_WITNESS_POLICY</code> decides about new requests: <code>open</code> agrees at once, <code>approval</code> waits for you here, <code>off</code> refuses.</p>
+        <div id="adminWitnessed"></div>
+        <pre id="witnessedOut" aria-live="polite"></pre>
       </div>
     </section>
   </main>

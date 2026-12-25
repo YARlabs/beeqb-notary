@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::error::ApiError;
 use crate::outbound::check_webhook_url;
 use crate::receipts::{CHECKPOINT_COLUMNS, CheckpointRow};
+use crate::witnessing::attach_cosignature;
 
 use super::{AppState, check_admin_token};
 
@@ -243,23 +244,15 @@ async fn post_witness_cosignature(
         verify_c2sp_cosignature_v1(&req.witness_id, &req.witness_key_id, &body, c2sp_sig)?;
     }
 
-    // One statement, so that two witnesses at the same time do not overwrite each other.
-    let updated: Option<Value> = sqlx::query_scalar(
-        "UPDATE checkpoints SET witness_cosignatures_json = witness_cosignatures_json || $1
-         WHERE tree_size = $2 AND NOT witness_cosignatures_json @> $3
-         RETURNING witness_cosignatures_json",
-    )
-    .bind(json!([WitnessCosignature {
-        witness_id: req.witness_id.clone(),
+    let cosignature = WitnessCosignature {
+        witness_id: req.witness_id,
         witness_key_id: req.witness_key_id,
         timestamp: w_ts,
         signature: req.signature,
         c2sp_signature: req.c2sp_signature,
-    }]))
-    .bind(checkpoint.payload.tree_size as i64)
-    .bind(json!([{ "witness_id": req.witness_id }]))
-    .fetch_optional(&state.pool)
-    .await?;
+    };
+    let updated =
+        attach_cosignature(&state.pool, checkpoint.payload.tree_size, &cosignature).await?;
     if let Some(witnesses) = updated {
         checkpoint.witness_cosignatures = serde_json::from_value(witnesses).unwrap_or_default();
     }

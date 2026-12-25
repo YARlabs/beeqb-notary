@@ -110,10 +110,15 @@ pub fn client(timeout: Duration, allow_private: bool) -> Result<reqwest::Client,
 }
 
 /// The body of a successful response, unless it is larger than `max` bytes.
-pub async fn read_body(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
+pub async fn read_body(resp: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
+    read_any_body(resp, max).await
+}
+
+/// The body of any response, unless it is larger than `max` bytes.
+pub async fn read_any_body(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         if body.len() + chunk.len() > max {

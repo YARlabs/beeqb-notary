@@ -38,6 +38,14 @@ pub struct ServerConfig {
     pub webhook_allow_private: bool,
     /// Interval in seconds for active federation peer checkpoint sync (`0` = disabled).
     pub federation_sync_interval_sec: u64,
+    /// Whether other notaries may have this one as their witness.
+    pub witness_policy: WitnessPolicy,
+    /// Notaries that shall witness this one.
+    pub witness_urls: Vec<String>,
+    /// How often the newest checkpoint is sent to them.
+    pub witness_interval_sec: u64,
+    /// Where others reach this notary; `https://{notary_id}` if not set.
+    pub public_url: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -66,6 +74,31 @@ impl Default for ServerConfig {
             trust_proxy: false,
             webhook_allow_private: false,
             federation_sync_interval_sec: 0,
+            witness_policy: WitnessPolicy::Off,
+            witness_urls: Vec::new(),
+            witness_interval_sec: 60,
+            public_url: None,
+        }
+    }
+}
+
+/// Who agrees to witness another notary that asks for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WitnessPolicy {
+    /// Nobody: requests are refused.
+    Off,
+    /// The administrator, one by one.
+    Approval,
+    /// The server itself, at once.
+    Open,
+}
+
+impl WitnessPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Approval => "approval",
+            Self::Open => "open",
         }
     }
 }
@@ -199,11 +232,36 @@ impl ServerConfig {
                 "NOTARY_FEDERATION_SYNC_INTERVAL_SEC",
                 d.federation_sync_interval_sec,
             )?,
+            witness_policy: match var("NOTARY_WITNESS_POLICY").as_deref() {
+                None | Some("off") => WitnessPolicy::Off,
+                Some("approval") => WitnessPolicy::Approval,
+                Some("open") => WitnessPolicy::Open,
+                Some(_) => {
+                    return Err("NOTARY_WITNESS_POLICY: expected off, approval or open".into());
+                }
+            },
+            witness_urls: var("NOTARY_WITNESS_URLS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|url| url.trim().trim_end_matches('/').to_string())
+                .filter(|url| !url.is_empty())
+                .collect(),
+            witness_interval_sec: number("NOTARY_WITNESS_INTERVAL_SEC", d.witness_interval_sec)?,
+            public_url: var("NOTARY_PUBLIC_URL"),
         };
         for (name, url) in [
             ("NOTARY_TSA_URL", &config.tsa_url),
             ("NOTARY_KMS_ENDPOINT", &config.kms_endpoint),
-        ] {
+            ("NOTARY_PUBLIC_URL", &config.public_url),
+        ]
+        .into_iter()
+        .map(|(name, url)| (name, url.as_ref()))
+        .chain(
+            config
+                .witness_urls
+                .iter()
+                .map(|url| ("NOTARY_WITNESS_URLS", Some(url))),
+        ) {
             if let Some(url) = url
                 && !reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
             {
@@ -212,6 +270,12 @@ impl ServerConfig {
         }
         config.kms()?;
         Ok(config)
+    }
+
+    pub fn public_url(&self) -> String {
+        self.public_url
+            .clone()
+            .unwrap_or_else(|| format!("https://{}", self.notary_id))
     }
 
     pub fn s3_uri(&self) -> Option<&str> {
@@ -258,6 +322,16 @@ mod tests {
     fn invalid_values_are_errors() {
         assert_eq!(with(&[]).unwrap().rate_limit_per_min, 600);
         assert!(with(&[("NOTARY_RATE_LIMIT_PER_MIN", "many")]).is_err());
+        assert!(with(&[("NOTARY_WITNESS_POLICY", "yes")]).is_err());
+        assert!(with(&[("NOTARY_WITNESS_URLS", "https://a.example, b.example")]).is_err());
+        let two = with(&[(
+            "NOTARY_WITNESS_URLS",
+            "https://a.example/, https://b.example",
+        )]);
+        assert_eq!(
+            two.unwrap().witness_urls,
+            ["https://a.example", "https://b.example"]
+        );
         assert!(with(&[("NOTARY_TSA_URL", "tsa.example")]).is_err());
         assert!(with(&[("NOTARY_TSA_URL", "https://tsa.example")]).is_ok());
         assert!(with(&[("NOTARY_KMS_KEY_ID", "k")]).is_err());

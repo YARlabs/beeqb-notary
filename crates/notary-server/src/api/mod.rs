@@ -9,6 +9,7 @@ mod mandates;
 mod pages;
 mod status;
 mod witnesses;
+mod witnessing;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -53,6 +54,8 @@ pub struct AppState {
     pub workers: Arc<Workers>,
     pub uploads: Arc<Semaphore>,
     pub streams: Arc<Semaphore>,
+    pub notary_reads: Arc<Semaphore>,
+    pub notary_read_limiter: Arc<RateLimiter>,
     pub stopping: Arc<AtomicBool>,
     pub http_metrics: Arc<HttpMetrics>,
     pub metrics_cache: Arc<Mutex<Option<(Instant, String)>>>,
@@ -96,6 +99,7 @@ fn routes() -> Router<AppState> {
         evidence::routes(),
         log::routes(),
         witnesses::routes(),
+        witnessing::routes(),
         federation::routes(),
     ]
     .into_iter()

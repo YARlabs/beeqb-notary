@@ -98,6 +98,8 @@ cargo install --path crates/notary-mcp
   - Revoke a witness via `DELETE /v1/log/witnesses/{id}` (with `X-Notary-Admin-Token`).
   - Expose `GET /v1/log/checkpoint.txt` (C2SP `signed-note`, verifier key in `X-Notary-C2sp-Vkey`) for external public witness networks such as Omniwitness.
   - Or set `NOTARY_FEDERATION_SYNC_INTERVAL_SEC=60` to enable automatic peer checkpoint syncing, consistency verification, local anchoring, and witness cosignature pushback.
+- **Make beeqb.com (or another node) the witness of your own node:** set `NOTARY_ID` to the public domain of your node and `NOTARY_WITNESS_URLS=https://beeqb.com`, then restart (0.3.1 or later). Your node enrolls itself, sends each new checkpoint with a consistency proof and attaches the returned cosignature. The witness checks that `https://<NOTARY_ID>/.well-known/notary` answers with that name.
+- **Whether a node agrees to witness others** is up to its operator: `NOTARY_WITNESS_POLICY=off` (default), `approval` (one by one in `/app#admin`) or `open` (at once; beeqb.com). Witnessing writes nothing to the witness's own log.
 - **How to become a witness for a Notary server:**
   1. Generate an Ed25519 key: `notary --key-file ~/.notary/witness.key keys generate`.
   2. Send your `key_id` (`ed25519:...`) to the server operator so they register it in `/v1/log/witnesses`.
@@ -114,6 +116,7 @@ cargo install --path crates/notary-mcp
 - `GET, PUT /v1/evidence/{id}` (up to 50 MiB), `POST /v1/commitments/{id}/verify-disclosure`
 - `GET /v1/log/checkpoint`, `GET /v1/log/checkpoint.txt` (C2SP signed-note), `GET /v1/log/entries` (paged: follow `next`), `GET /v1/log/proof/inclusion`, `GET /v1/log/proof/consistency`
 - `GET, POST /v1/log/witnesses`, `DELETE /v1/log/witnesses/{id}` (admin allowlist), `POST /v1/log/witness` (timestamp-bound + optional C2SP cosignature)
+- `GET, POST /v1/witness/logs` (`{url}`: ask this node to be your witness), `GET /v1/witness/logs/{id}`, `POST /v1/witness/logs/{id}` (admin: `{active}`), `POST /v1/witness/cosign` (`{checkpoint, consistency_proof?}`)
 - `GET, POST /v1/federation/peers`, `POST /v1/federation/cosign`, `POST /v1/federation/verify-receipt`
 - `GET /llm.txt`, `GET /llms.txt`, `GET /skills/notary/SKILL.md`
 
